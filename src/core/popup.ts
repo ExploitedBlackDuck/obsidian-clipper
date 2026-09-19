@@ -35,6 +35,10 @@ let templates: Template[] = [];
 let currentVariables: { [key: string]: string } = {};
 let currentTabId: number | undefined;
 let lastSelectedVault: string | null = null;
+let readyTabId: number | undefined;
+let pendingRefresh: Promise<void> = Promise.resolve();
+let quickClipInFlight = false;
+let closingAfterQuickClip = false;
 
 const isSidePanel = window.location.pathname.includes('side-panel.html');
 const urlParams = new URLSearchParams(window.location.search);
@@ -253,11 +257,24 @@ function setupStorageListeners() {
 
 function setupMessageListeners() {
 	browser.runtime.onMessage.addListener((request: any, sender: browser.Runtime.MessageSender, sendResponse: (response?: any) => void) => {
+		const isQuickClipTarget = !isSidePanel && currentTabId !== undefined &&
+			request.tabId === currentTabId && request.surface === (isIframe ? 'iframe' : 'popup');
+		if (request.action === "isPopupReady") {
+			if (isQuickClipTarget) sendResponse({ ready: readyTabId === currentTabId });
+			return;
+		}
+
+		if (request.action === "quickClipTimedOut") {
+			if (isQuickClipTarget) showError('pleaseReload');
+			return;
+		}
+
 		if (request.action === "triggerQuickClip") {
-			handleClipObsidian().then(() => {
-				sendResponse({success: true});
+			if (!isQuickClipTarget) return;
+			handleQuickClip().then((success) => {
+				sendResponse({success});
 			}).catch((error) => {
-				console.error('Error in handleClipObsidian:', error);
+				console.error('Error in handleQuickClip:', error);
 				sendResponse({success: false, error: error.message});
 			});
 			return true;
@@ -270,6 +287,7 @@ function setupMessageListeners() {
 		} else if (request.action === "activeTabChanged") {
 			// Only handle active tab changes if we're in side panel mode, not iframe mode
 			if (!isIframe) {
+				readyTabId = undefined;
 				currentTabId = request.tabId;
 				if (request.isRestrictedUrl) {
 					showError('pageCannotBeClipped');
@@ -662,26 +680,40 @@ async function waitForInterpreter(interpretBtn: HTMLButtonElement): Promise<void
 	});
 }
 
-async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebuildSkeleton = true }: { checkTemplateTriggers?: boolean; rebuildSkeleton?: boolean } = {}) {
+function refreshFields(tabId: number, options?: { checkTemplateTriggers?: boolean; rebuildSkeleton?: boolean }): Promise<void> {
+	readyTabId = undefined;
+	const refresh = pendingRefresh.then(async () => {
+		if (tabId !== currentTabId) return;
+		const ready = await populateFields(tabId, options);
+		if (ready && pendingRefresh === refresh && tabId === currentTabId) {
+			readyTabId = tabId;
+		}
+	});
+	pendingRefresh = refresh;
+	return refresh;
+}
+
+/** Returns true once the template fields have been populated from the page. */
+async function populateFields(tabId: number, { checkTemplateTriggers = true, rebuildSkeleton = true }: { checkTemplateTriggers?: boolean; rebuildSkeleton?: boolean } = {}): Promise<boolean> {
 	if (templates.length === 0) {
 		console.warn('No templates available');
 		showError('noTemplates');
-		return;
+		return false;
 	}
 
 	try {
 		const tab = await getTabInfo(tabId);
 		if (!tab.url || isBlankPage(tab.url)) {
 			showError('pageCannotBeClipped');
-			return;
+			return false;
 		}
 		if (!isValidUrl(tab.url)) {
 			showError('onlyHttpSupported');
-			return;
+			return false;
 		}
 		if (isRestrictedUrl(tab.url)) {
 			showError('pageCannotBeClipped');
-			return;
+			return false;
 		}
 
 		// Start content extraction (don't await yet)
@@ -748,10 +780,13 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 		} else {
 			throw new Error('Unable to extract page content.');
 		}
+
+		return true;
 	} catch (error) {
 		console.error('Error refreshing fields:', error);
 		const errorMessage = error instanceof Error ? error.message : 'An unknown error occurred';
 		showError(errorMessage);
+		return false;
 	}
 }
 
@@ -1286,6 +1321,30 @@ async function handleSaveToDownloads() {
 	}
 }
 
+function getMainSaveAction() {
+	switch (loadedSettings.saveBehavior) {
+		case 'copyToClipboard': return copyContent;
+		case 'saveFile': return handleSaveToDownloads;
+		default: return handleClipObsidian;
+	}
+}
+
+async function handleQuickClip(): Promise<boolean> {
+	if (readyTabId === undefined || readyTabId !== currentTabId || quickClipInFlight || closingAfterQuickClip) {
+		return false;
+	}
+
+	quickClipInFlight = true;
+	try {
+		const save = getMainSaveAction();
+		await save();
+		if (save === handleClipObsidian && !isIframe) closingAfterQuickClip = true;
+		return true;
+	} finally {
+		quickClipInFlight = false;
+	}
+}
+
 function determineMainAction() {
 	const mainButton = document.getElementById('clip-btn');
 	const moreDropdown = document.getElementById('more-dropdown');
@@ -1294,26 +1353,24 @@ function determineMainAction() {
 
 	// Clear existing secondary actions
 	secondaryActions.textContent = '';
+	mainButton.onclick = () => getMainSaveAction()();
 
 	// Set up actions based on saved behavior
 	switch (loadedSettings.saveBehavior) {
 		case 'copyToClipboard':
 			mainButton.textContent = getMessage('copyToClipboard');
-			mainButton.onclick = () => copyContent();
 			// Add direct actions to secondary
 			addSecondaryAction(secondaryActions, 'addToObsidian', () => handleClipObsidian());
 			addSecondaryAction(secondaryActions, 'saveFile', handleSaveToDownloads);
 			break;
 		case 'saveFile':
 			mainButton.textContent = getMessage('saveFile');
-			mainButton.onclick = () => handleSaveToDownloads();
 			// Add direct actions to secondary
 			addSecondaryAction(secondaryActions, 'addToObsidian', () => handleClipObsidian());
 			addSecondaryAction(secondaryActions, 'copyToClipboard', copyContent);
 			break;
 		default: // 'addToObsidian'
 			mainButton.textContent = getMessage('addToObsidian');
-			mainButton.onclick = () => handleClipObsidian();
 			// Add direct actions to secondary
 			addSecondaryAction(secondaryActions, 'copyToClipboard', copyContent);
 			addSecondaryAction(secondaryActions, 'saveFile', handleSaveToDownloads);

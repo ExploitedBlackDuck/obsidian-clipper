@@ -8,6 +8,7 @@ import { Settings } from './types/types';
 import { debugLog } from './utils/debug';
 import { incrementStat } from './utils/storage-utils';
 import { hasStoredHighlights } from './utils/url-utils';
+import { waitForPopupReady, PopupReadyResponse } from './utils/popup-readiness';
 
 const enMessages: Record<string, { message: string }> = require('./_locales/en/messages.json');
 
@@ -806,6 +807,28 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 	return undefined;
 });
 
+// Ask the popup to save the current page, but only once it reports that it has
+// opened and finished extracting page content. A template whose variables
+// resolve asynchronously (a YouTube {{transcript}}) is still empty for the first
+// moments after the popup opens, and saving then produces a blank note.
+async function triggerQuickClipWhenPopupReady(tabId: number, surface: 'popup' | 'iframe'): Promise<void> {
+	const target = { tabId, surface };
+	const ready = await waitForPopupReady(
+		() => browser.runtime.sendMessage({ action: "isPopupReady", ...target }) as Promise<PopupReadyResponse>
+	);
+
+	if (!ready) {
+		console.error("Quick clip cancelled: the popup did not report that it was ready.");
+		await browser.runtime.sendMessage({ action: "quickClipTimedOut", ...target }).catch(() => {});
+		return;
+	}
+
+	await browser.runtime.sendMessage({ action: "triggerQuickClip", ...target })
+		.catch(error => console.error("Failed to send quick clip message:", error));
+}
+
+const quickClipsInFlight = new Set<number>();
+
 browser.commands.onCommand.addListener(async (command, tab) => {
 	// Some browsers (e.g. Orion) don't pass the tab parameter, so fall back to querying
 	if (!tab?.id) {
@@ -814,12 +837,17 @@ browser.commands.onCommand.addListener(async (command, tab) => {
 	}
 
 	if (command === 'quick_clip') {
-		if (tab?.id) {
-			openPopup();
-			setTimeout(() => {
-				browser.runtime.sendMessage({action: "triggerQuickClip"})
-					.catch(error => console.error("Failed to send quick clip message:", error));
-			}, 500);
+		if (tab?.id && !quickClipsInFlight.has(tab.id)) {
+			const tabId = tab.id;
+			quickClipsInFlight.add(tabId);
+			try {
+				const surface = await openPopup();
+				await triggerQuickClipWhenPopupReady(tabId, surface);
+			} catch (error) {
+				console.error("Quick clip failed:", error);
+			} finally {
+				quickClipsInFlight.delete(tabId);
+			}
 		}
 	}
 	if (command === "toggle_highlighter" && tab?.id) {
@@ -1131,17 +1159,18 @@ async function updateActionPopup(openBehavior?: Settings['openBehavior']): Promi
 let currentOpenBehavior: Settings['openBehavior'] = 'popup';
 
 // In reader/embedded mode, opens embedded iframe instead of popup.
-async function openPopup(): Promise<void> {
+async function openPopup(): Promise<'popup' | 'iframe'> {
 	if (currentOpenBehavior === 'reader' || currentOpenBehavior === 'embedded') {
 		const tabs = await browser.tabs.query({ active: true, currentWindow: true });
 		const tab = tabs[0];
 		if (tab?.id && tab.url && isValidUrl(tab.url) && !isBlankPage(tab.url)) {
 			await sendMessageToContentScript(tab.id, { action: "toggle-iframe" });
-			return;
+			return 'iframe';
 		}
 		// Fall through to popup if tab is invalid
 	}
 	await browser.action.openPopup();
+	return 'popup';
 }
 
 browser.action.onClicked.addListener(async (tab) => {

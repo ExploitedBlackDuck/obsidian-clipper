@@ -44,6 +44,7 @@ function normalizeText(html: string): string {
 }
 
 interface ContentResponse {
+	asyncExtractionFailed?: boolean;
 	content: string;
 	selectedHtml: string;
 	extractedContent: ExtractedContent;

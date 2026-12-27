@@ -781,7 +781,7 @@ async function populateFields(tabId: number, { checkTemplateTriggers = true, reb
 			throw new Error('Unable to extract page content.');
 		}
 
-		return true;
+		return !extractedData.asyncExtractionFailed;
 	} catch (error) {
 		console.error('Error refreshing fields:', error);
 		const errorMessage = error instanceof Error ? error.message : 'An unknown error occurred';
@@ -1253,10 +1253,11 @@ export async function copyToClipboard(content: string) {
 		try {
 			await navigator.clipboard.writeText(content);
 		} catch {
-			await browser.runtime.sendMessage({
+			const result = await browser.runtime.sendMessage({
 				action: 'copy-to-clipboard',
 				text: content
-			});
+			}) as { success?: boolean; error?: string } | undefined;
+			if (!result?.success) throw new Error(result?.error || 'Clipboard write failed');
 		}
 
 		const pathField = document.getElementById('path-name-field') as HTMLInputElement;
@@ -1278,9 +1279,11 @@ export async function copyToClipboard(content: string) {
 				clipButton.textContent = originalText;
 			}, 1500);
 		}
+		return true;
 	} catch (error) {
 		console.error('Failed to copy to clipboard:', error);
 		showError('failedToCopyText');
+		return false;
 	}
 }
 
@@ -1300,13 +1303,18 @@ async function handleSaveToDownloads() {
 		const frontmatter = await generateFrontmatter(properties);
 		const fileContent = frontmatter + noteContentField.value;
 
+		let writeFailed = false;
 		await saveFile({
 			content: fileContent,
 			fileName,
 			mimeType: 'text/markdown',
 			tabId: currentTabId,
-			onError: (error) => showError('failedToSaveFile')
+			onError: () => { writeFailed = true; }
 		});
+		if (writeFailed) {
+			showError('failedToSaveFile');
+			return false;
+		}
 
 		const tabInfo = await getCurrentTabInfo();
 		await incrementStat('saveFile', vault, path, tabInfo.url, tabInfo.title);
@@ -1315,9 +1323,11 @@ async function handleSaveToDownloads() {
 		if (moreDropdown) {
 			moreDropdown.classList.remove('show');
 		}
+		return true;
 	} catch (error) {
 		console.error('Failed to save file:', error);
 		showError('failedToSaveFile');
+		return false;
 	}
 }
 
@@ -1337,7 +1347,7 @@ async function handleQuickClip(): Promise<boolean> {
 	quickClipInFlight = true;
 	try {
 		const save = getMainSaveAction();
-		await save();
+		if (await save() === false) return false;
 		if (save === handleClipObsidian && !isIframe) closingAfterQuickClip = true;
 		return true;
 	} finally {
@@ -1377,8 +1387,8 @@ function determineMainAction() {
 	}
 }
 
-async function handleClipObsidian(): Promise<void> {
-	if (!currentTemplate) return;
+async function handleClipObsidian(): Promise<boolean> {
+	if (!currentTemplate) return false;
 
 	const vaultDropdown = document.getElementById('vault-select') as HTMLSelectElement;
 	const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
@@ -1388,7 +1398,7 @@ async function handleClipObsidian(): Promise<void> {
 
 	if (!vaultDropdown || !noteContentField) {
 		showError('Some required fields are missing. Please try reloading the extension.');
-		return;
+		return false;
 	}
 
 	try {
@@ -1424,6 +1434,7 @@ async function handleClipObsidian(): Promise<void> {
 		if (!isSidePanel) {
 			setTimeout(() => window.close(), 500);
 		}
+		return true;
 	} catch (error) {
 		console.error('Error in handleClipObsidian:', error);
 		showError('failedToSaveFile');
@@ -1473,7 +1484,7 @@ async function copyContent() {
 	const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
 	const frontmatter = await generateFrontmatter(properties);
 	const fileContent = frontmatter + noteContentField.value;
-	await copyToClipboard(fileContent);
+	return copyToClipboard(fileContent);
 }
 
 // Update the resize event listener to use the debounced version

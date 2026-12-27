@@ -88,6 +88,7 @@ declare global {
 	browser.runtime.sendMessage({ action: "contentScriptLoaded" });
 
 	interface ContentResponse {
+		asyncExtractionFailed?: boolean;
 		content: string;
 		selectedHtml: string;
 		extractedContent: { [key: string]: string };
@@ -219,8 +220,12 @@ declare global {
 				const parseTimeout = new Promise<never>((_, reject) =>
 					setTimeout(() => reject(new Error('parseAsync timeout')), 8000)
 				);
+				let asyncExtractionFailed = false;
 				const defuddled = await Promise.race([defuddle.parseAsync(), parseTimeout])
-					.catch(() => defuddle.parse());
+					.catch(() => {
+						asyncExtractionFailed = true;
+						return defuddle.parse();
+					});
 				// Defuddle reads the stamps but leaves them on the page.
 				clearShadowStamps(document);
 				const extractedContent: { [key: string]: string } = {
@@ -270,6 +275,7 @@ declare global {
 				const cleanedHtml = doc.documentElement.outerHTML;
 
 				const response: ContentResponse = {
+					asyncExtractionFailed,
 					author: defuddled.author,
 					content: defuddled.content,
 					description: defuddled.description,

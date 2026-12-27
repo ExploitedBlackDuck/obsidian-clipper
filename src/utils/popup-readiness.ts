@@ -32,7 +32,9 @@ export async function waitForPopupReady(
 	askPopup: () => Promise<PopupReadyResponse | undefined | null>,
 	options: WaitForPopupReadyOptions = {}
 ): Promise<boolean> {
-	const { attempts = 100, intervalMs = 100, sleep = defaultSleep } = options;
+	// Allow for 3 seconds of shadow-DOM work and 8 seconds of async parsing,
+	// plus time for the popup to register its listener and populate the fields.
+	const { attempts = 150, intervalMs = 100, sleep = defaultSleep } = options;
 
 	for (let attempt = 0; attempt < attempts; attempt++) {
 		// Query immediately, then space out the retries.

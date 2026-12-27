@@ -17,6 +17,8 @@ const popupCode = functionsFrom('src/core/popup.ts', [
 	'setupMessageListeners', 'refreshFields', 'handleQuickClip', 'getMainSaveAction',
 ]);
 const backgroundCode = functionsFrom('src/background.ts', ['triggerQuickClipWhenPopupReady']);
+const openPopupCode = functionsFrom('src/background.ts', ['openPopup']);
+const populateCode = functionsFrom('src/core/popup.ts', ['populateFields']);
 
 function setup(saveBehavior = 'addToObsidian', surface = 'popup') {
 	type Listener = (message: unknown, sender: unknown, respond: (value: unknown) => void) => boolean | undefined;
@@ -29,9 +31,9 @@ function setup(saveBehavior = 'addToObsidian', surface = 'popup') {
 		})),
 	} };
 	const actions = {
-		addToObsidian: vi.fn(async () => {}),
-		saveFile: vi.fn(async () => {}),
-		copyToClipboard: vi.fn(async () => {}),
+		addToObsidian: vi.fn(async () => true),
+		saveFile: vi.fn(async () => true),
+		copyToClipboard: vi.fn(async () => true),
 	};
 	const populateFields = vi.fn(async () => true);
 	const showError = vi.fn();
@@ -67,7 +69,10 @@ test.each(['addToObsidian', 'copyToClipboard', 'saveFile'] as const)(
 			extracted = true;
 			return true;
 		});
-		app.actions[behavior].mockImplementation(async () => { expect(extracted).toBe(true); });
+		app.actions[behavior].mockImplementation(async () => {
+			expect(extracted).toBe(true);
+			return true;
+		});
 		const refresh = app.refresh();
 		const quickClip = app.trigger();
 		await vi.advanceTimersByTimeAsync(500);
@@ -100,7 +105,7 @@ test.each(['failed', 'stalled'])('cancels for %s extraction without invoking a s
 	app.populateFields.mockImplementation(() => mode === 'failed' ? Promise.resolve(false) : new Promise(() => {}));
 	void app.refresh();
 	const quickClip = app.trigger();
-	await vi.advanceTimersByTimeAsync(10_000);
+	await vi.advanceTimersByTimeAsync(15_000);
 	await quickClip;
 	expect(app.showError).toHaveBeenCalledWith('pleaseReload');
 	for (const action of Object.values(app.actions)) expect(action).not.toHaveBeenCalled();
@@ -109,11 +114,11 @@ test.each(['failed', 'stalled'])('cancels for %s extraction without invoking a s
 test('ignores duplicate save messages during a save and during the popup closing delay', async () => {
 	const app = setup();
 	await app.refresh();
-	let finish!: () => void;
-	app.actions.addToObsidian.mockImplementation(() => new Promise<void>(resolve => { finish = resolve; }));
+	let finish!: (success: boolean) => void;
+	app.actions.addToObsidian.mockImplementation(() => new Promise<boolean>(resolve => { finish = resolve; }));
 	const first = app.send('triggerQuickClip');
 	await expect(app.send('triggerQuickClip')).resolves.toEqual({ success: false });
-	finish();
+	finish(true);
 	await expect(first).resolves.toEqual({ success: true });
 	await expect(app.send('triggerQuickClip')).resolves.toEqual({ success: false });
 	expect(app.actions.addToObsidian).toHaveBeenCalledOnce();
@@ -125,4 +130,49 @@ test('a warm embedded clipper can run sequential shortcuts', async () => {
 	await app.trigger();
 	await app.trigger();
 	expect(app.actions.addToObsidian).toHaveBeenCalledTimes(2);
+});
+
+test('a rejected popup open still lets Quick Clip save through the warm popup', async () => {
+	const app = setup();
+	await app.refresh();
+	const open = new Function('browser', 'console', `
+		const currentOpenBehavior = 'popup';
+		${openPopupCode}
+		return openPopup;
+	`)({ action: { openPopup: vi.fn(async () => { throw new Error('Already open'); }) } }, { debug: vi.fn() });
+	await expect(open()).rejects.toThrow('Already open');
+	await expect(open(42)).resolves.toBe('popup');
+	await app.trigger();
+	expect(app.actions.addToObsidian).toHaveBeenCalledOnce();
+});
+
+test('sync fallback fields stay usable for manual clipping but do not acknowledge Quick Clip readiness', async () => {
+	const app = setup();
+	const fillFields = vi.fn(async () => {});
+	const populate = new Function('fillTemplateFieldValues', 'console', `
+		const templates = [{ properties: [] }];
+		const currentTemplate = templates[0];
+		let currentVariables;
+		const getTabInfo = async () => ({ url: 'https://example.test/video' });
+		const isBlankPage = () => false, isValidUrl = () => true, isRestrictedUrl = () => false;
+		const memoizedExtractPageContent = async () => ({ content: '<p>Video</p>', asyncExtractionFailed: true });
+		const initializePageContent = async () => ({ currentVariables: { title: 'Synthetic video' } });
+		const updateVariablesPanel = () => {};
+		${populateCode}
+		return () => populateFields(42, { checkTemplateTriggers: false, rebuildSkeleton: false });
+	`)(fillFields, { log: vi.fn() });
+	app.populateFields.mockImplementation(populate);
+	await app.refresh();
+	expect(fillFields).toHaveBeenCalledOnce();
+	await expect(app.send('isPopupReady')).resolves.toEqual({ ready: false });
+	await expect(app.send('triggerQuickClip')).resolves.toEqual({ success: false });
+	expect(app.actions.addToObsidian).not.toHaveBeenCalled();
+});
+
+test.each(['saveFile', 'copyToClipboard'] as const)('reports %s failure and allows a retry', async behavior => {
+	const app = setup(behavior);
+	await app.refresh();
+	app.actions[behavior].mockResolvedValueOnce(false);
+	await expect(app.send('triggerQuickClip')).resolves.toEqual({ success: false });
+	await expect(app.send('triggerQuickClip')).resolves.toEqual({ success: true });
 });

@@ -1170,7 +1170,14 @@ async function openPopup(quickClipTabId?: number): Promise<'popup' | 'iframe'> {
 		}
 		// Fall through to popup if tab is invalid
 	}
-	await browser.action.openPopup();
+	try {
+		await browser.action.openPopup();
+	} catch (error) {
+		if (quickClipTabId === undefined) throw error;
+		// Some browsers reject when the popup is already open. The targeted
+		// readiness handshake still determines whether there is a usable popup.
+		console.debug("Quick Clip could not open a new popup:", error);
+	}
 	return 'popup';
 }
 

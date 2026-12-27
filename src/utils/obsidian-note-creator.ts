@@ -14,31 +14,30 @@ export async function generateFrontmatter(properties: Property[]): Promise<strin
 	return generateFrontmatterCore(properties, typeMap);
 }
 
-function openObsidianUrl(url: string): void {
-	browser.runtime.sendMessage({
+async function openObsidianUrl(url: string, tabId: number): Promise<void> {
+	const response = await browser.runtime.sendMessage({
 		action: "openObsidianUrl",
-		url: url
-	}).catch((error) => {
-		console.error('Error opening Obsidian URL via background script:', error);
-		window.open(url, '_blank');
-	});
+		url,
+		tabId
+	}) as { success?: boolean; error?: string } | undefined;
+	if (!response?.success) throw new Error(response?.error || 'Failed to open Obsidian');
 }
 
-async function tryClipboardWrite(fileContent: string, obsidianUrl: string): Promise<void> {
-	const success = await copyToClipboard(fileContent);
+async function tryClipboardWrite(fileContent: string, obsidianUrl: string, tabId: number): Promise<void> {
+	const success = await copyToClipboard(fileContent, tabId);
 	
 	if (success) {
 		// &clipboard tells Obsidian to read data from clipboard instead of the content param.
 		// content is a fallback shown only if Obsidian can't access the clipboard (e.g. on Linux).
 		obsidianUrl += `&clipboard&content=${encodeURIComponent(getMessage('clipboardError', 'https://help.obsidian.md/web-clipper/troubleshoot'))}`;
-		openObsidianUrl(obsidianUrl);
+		await openObsidianUrl(obsidianUrl, tabId);
 		console.log('Obsidian URL:', obsidianUrl);
 	} else {
 		console.error('All clipboard methods failed, falling back to URI method');
 		// Final fallback: use URI method with actual content (same as legacy mode)
 		// Note: We don't add &clipboard here since we're bypassing the clipboard entirely
 		obsidianUrl += `&content=${encodeURIComponent(fileContent)}`;
-		openObsidianUrl(obsidianUrl);
+		await openObsidianUrl(obsidianUrl, tabId);
 		console.log('Obsidian URL (URI fallback):', obsidianUrl);
 	}
 }
@@ -49,6 +48,7 @@ export async function saveToObsidian(
 	path: string,
 	vault: string,
 	behavior: Template['behavior'],
+	tabId: number,
 ): Promise<void> {
 	let obsidianUrl: string;
 
@@ -86,9 +86,9 @@ export async function saveToObsidian(
 		// Use the URI method
 		obsidianUrl += `&content=${encodeURIComponent(fileContent)}`;
 		console.log('Obsidian URL:', obsidianUrl);
-		openObsidianUrl(obsidianUrl);
+		await openObsidianUrl(obsidianUrl, tabId);
 	} else {
 		// Try to copy to clipboard with fallback mechanisms
-		await tryClipboardWrite(fileContent, obsidianUrl);
+		await tryClipboardWrite(fileContent, obsidianUrl, tabId);
 	}
 }

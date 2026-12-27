@@ -166,7 +166,16 @@ async function initializeExtension(tabId: number) {
 		
 		// First, add the browser class to allow browser-specific styles to apply
 		await addBrowserClassToHtml();
-		
+
+		// Android shows the popup in a full-width sheet. Firefox doesn't expose
+		// getPlatformInfo in the embedded iframe.
+		const isAndroid = browser.runtime.getPlatformInfo
+			? (await browser.runtime.getPlatformInfo()).os === 'android'
+			: /android/i.test(navigator.userAgent);
+		if (isAndroid) {
+			document.documentElement.classList.add('is-android', 'is-mobile');
+		}
+
 		// Set an initial large height to allow the browser to determine the maximum height
 		// This is necessary for browsers that allow scaling the popup via page zoom
 		document.documentElement.style.setProperty('--chromium-popup-height', '2000px');
@@ -314,7 +323,7 @@ document.addEventListener('DOMContentLoaded', async function() {
 		// Check if we should open in an iframe, but only if the URL is valid
 		if (isValidUrl(tab.url) && !isBlankPage(tab.url) && openBehavior === 'embedded' && !isIframe && !isSidePanel) {
 			try {
-				const response = await browser.runtime.sendMessage({ action: "getActiveTabAndToggleIframe" }) as { success?: boolean; error?: string };
+				const response = await browser.runtime.sendMessage({ action: "getActiveTabAndToggleIframe", tabId: currentTabId }) as { success?: boolean; error?: string };
 				if (response && response.success) {
 					window.close();
 					return; // Exit script after closing the window
@@ -440,10 +449,12 @@ function setupEventListeners(tabId: number) {
 		if (embeddedModeButton) {
 			embeddedModeButton.addEventListener('click', async function() {
 				try {
-					await browser.runtime.sendMessage({ action: "getActiveTabAndToggleIframe" });
+					const response = await browser.runtime.sendMessage({ action: "getActiveTabAndToggleIframe", tabId: currentTabId }) as { success?: boolean; error?: string };
+					if (!response?.success) throw new Error(response?.error || 'Failed to open embedded clipper');
 					setTimeout(() => window.close(), 50);
 				} catch (error) {
-					console.error('Error toggling emedded iframe:', error);
+					console.error('Error toggling embedded iframe:', error);
+					showError('pleaseReload');
 				}
 			});
 		}
@@ -470,13 +481,14 @@ function setupEventListeners(tabId: number) {
 
 	if (copyContentButton) {
 		copyContentButton.addEventListener('click', async () => {
+			const tabId = currentTabId;
 			const properties = getPropertiesFromDOM();
 
 			const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
 			const frontmatter = await generateFrontmatter(properties);
 			const fileContent = frontmatter + noteContentField.value;
 			
-			await copyToClipboard(fileContent);
+			await copyToClipboard(fileContent, tabId);
 		});
 	}
 
@@ -1211,15 +1223,18 @@ async function toggleReaderMode(tabId: number) {
 	}
 }
 
-export async function copyToClipboard(content: string) {
+export async function copyToClipboard(content: string, tabId = currentTabId) {
 	try {
 		try {
 			await navigator.clipboard.writeText(content);
 		} catch {
-			await browser.runtime.sendMessage({
+			if (tabId === undefined) throw new Error('Missing selected tab');
+			const response = await browser.runtime.sendMessage({
 				action: 'copy-to-clipboard',
-				text: content
-			});
+				text: content,
+				tabId
+			}) as { success?: boolean; error?: string };
+			if (!response?.success) throw new Error(response?.error || 'Clipboard write failed');
 		}
 
 		const pathField = document.getElementById('path-name-field') as HTMLInputElement;
@@ -1319,7 +1334,8 @@ function determineMainAction() {
 }
 
 async function handleClipObsidian(): Promise<void> {
-	if (!currentTemplate) return;
+	const tabId = currentTabId;
+	if (!currentTemplate || tabId === undefined) return;
 
 	const vaultDropdown = document.getElementById('vault-select') as HTMLSelectElement;
 	const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
@@ -1355,7 +1371,7 @@ async function handleClipObsidian(): Promise<void> {
 		const noteName = isDailyNote ? '' : noteNameField?.value || '';
 		const path = isDailyNote ? '' : pathField?.value || '';
 
-		await saveToObsidian(fileContent, noteName, path, selectedVault, currentTemplate.behavior);
+		await saveToObsidian(fileContent, noteName, path, selectedVault, currentTemplate.behavior, tabId);
 		const tabInfo = await getCurrentTabInfo();
 		await incrementStat('addToObsidian', selectedVault, path, tabInfo.url, tabInfo.title);
 
@@ -1409,12 +1425,13 @@ function getActionIcon(actionType: string): string {
 }
 
 async function copyContent() {
+	const tabId = currentTabId;
 	const properties = getPropertiesFromDOM();
 
 	const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
 	const frontmatter = await generateFrontmatter(properties);
 	const fileContent = frontmatter + noteContentField.value;
-	await copyToClipboard(fileContent);
+	await copyToClipboard(fileContent, tabId);
 }
 
 // Update the resize event listener to use the debounced version

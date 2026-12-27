@@ -1,5 +1,6 @@
 import browser from 'webextension-polyfill';
 import { detectBrowser } from './utils/browser-detection';
+import { openObsidianUrl } from './utils/obsidian-url';
 import { updateCurrentActiveTab, resolveActiveTab, isValidUrl, isBlankPage, isNormalPageUrl } from './utils/active-tab-manager';
 import { TextHighlightData } from './utils/highlighter';
 import { debounce } from './utils/debounce';
@@ -7,6 +8,13 @@ import { Settings } from './types/types';
 import { debugLog } from './utils/debug';
 import { incrementStat } from './utils/storage-utils';
 import { hasStoredHighlights } from './utils/url-utils';
+
+const enMessages: Record<string, { message: string }> = require('./_locales/en/messages.json');
+
+// Safari's bundle has no _locales folder, so browser.i18n returns empty strings there.
+function getMessage(key: string): string {
+	return browser.i18n.getMessage(key) || enMessages[key]?.message || key;
+}
 
 const YOUTUBE_EMBED_RULE_ID = 9001;
 const YOUTUBE_INNERTUBE_RULE_ID = 9002;
@@ -159,12 +167,9 @@ async function injectContentScript(tabId: number): Promise<void> {
 	// Try immediately after injection, then back off with 50ms sleeps.
 	let ready = false;
 	for (let i = 0; i < 8; i++) {
-		try {
-			await browser.tabs.sendMessage(tabId, { action: "ping" });
+		if (await pingContentScript(tabId)) {
 			ready = true;
 			break;
-		} catch {
-			// Not ready yet
 		}
 		await new Promise(resolve => setTimeout(resolve, 50));
 	}
@@ -172,6 +177,15 @@ async function injectContentScript(tabId: number): Promise<void> {
 		throw new Error('Content script did not respond after injection');
 	}
 	debugLog('Clipper', 'Post-injection ping succeeded');
+}
+
+// Safari can resolve with undefined instead of rejecting when no content script answers.
+async function pingContentScript(tabId: number): Promise<boolean> {
+	try {
+		return (await browser.tabs.sendMessage(tabId, { action: "ping" })) !== undefined;
+	} catch {
+		return false;
+	}
 }
 
 async function ensureContentScriptLoadedInBackground(tabId: number): Promise<void> {
@@ -189,13 +203,10 @@ async function ensureContentScriptLoadedInBackground(tabId: number): Promise<voi
 	}
 
 	const load = (async () => {
-		try {
-			// Attempt to send a message to the content script
-			await browser.tabs.sendMessage(tabId, { action: "ping" });
+		if (await pingContentScript(tabId)) {
 			debugLog('Clipper', 'Content script ping succeeded');
-		} catch (error) {
-			// If the message fails, the content script is not loaded, so inject it
-			debugLog('Clipper', 'Ping failed, injecting content script...', error);
+		} else {
+			debugLog('Clipper', 'Ping failed, injecting content script...');
 			await injectContentScript(tabId);
 		}
 	})();
@@ -416,11 +427,12 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 
 		if (typedRequest.action === 'copy-to-clipboard' && typedRequest.text) {
 			// Use content script to copy to clipboard
-			browser.tabs.query({active: true, currentWindow: true}).then(async (tabs) => {
-				const currentTab = tabs[0];
-				if (currentTab && currentTab.id) {
+			const selectedTabId = typedRequest.tabId ?? sender.tab?.id;
+			(async () => {
+				const tabId = selectedTabId ?? (await resolveActiveTab())?.id;
+				if (tabId !== undefined) {
 					try {
-						const response = await routeMessageToTab(currentTab.id, {
+						const response = await routeMessageToTab(tabId, {
 							action: 'copy-text-to-clipboard',
 							text: typedRequest.text
 						});
@@ -435,7 +447,7 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 				} else {
 					sendResponse({success: false, error: 'No active tab found'});
 				}
-			});
+			})().catch(error => sendResponse({ success: false, error: String(error) }));
 			return true;
 		}
 
@@ -585,20 +597,14 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 		}
 
 		if (typedRequest.action === "getActiveTabAndToggleIframe") {
-			browser.tabs.query({active: true, currentWindow: true}).then(async (tabs) => {
-				const currentTab = tabs[0];
-				if (currentTab && currentTab.id) {
-					try {
-						await routeMessageToTab(currentTab.id, { action: "toggle-iframe" });
-						sendResponse({success: true});
-					} catch (error) {
-						console.error('Error sending toggle-iframe message:', error);
-						sendResponse({success: false, error: error instanceof Error ? error.message : String(error)});
-					}
-				} else {
-					sendResponse({success: false, error: 'No active tab found'});
-				}
-			});
+			const tabId = typedRequest.tabId ?? sender.tab?.id;
+			if (tabId === undefined) {
+				sendResponse({success: false, error: 'Missing selected tab'});
+			} else {
+				routeMessageToTab(tabId, { action: "toggle-iframe" })
+					.then(() => sendResponse({success: true}))
+					.catch(error => sendResponse({success: false, error: String(error)}));
+			}
 			return true;
 		}
 
@@ -757,28 +763,13 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 		}
 
 		if (typedRequest.action === "openObsidianUrl") {
-			const url = (typedRequest as any).url;
-			if (url) {
-				browser.tabs.query({active: true, currentWindow: true}).then((tabs) => {
-					const currentTab = tabs[0];
-					if (currentTab && currentTab.id) {
-						browser.tabs.update(currentTab.id, { url: url }).then(() => {
-							sendResponse({ success: true });
-						}).catch((error) => {
-							console.error('Error opening Obsidian URL:', error);
-							sendResponse({
-								success: false,
-								error: error instanceof Error ? error.message : String(error)
-							});
-						});
-					} else {
-						sendResponse({
-							success: false,
-							error: 'No active tab found'
-						});
-					}
+			const { url } = typedRequest;
+			const tabId = typedRequest.tabId ?? sender.tab?.id;
+			if (url && tabId !== undefined) {
+				openObsidianUrl(url, tabId).then(() => {
+					sendResponse({ success: true });
 				}).catch((error) => {
-					console.error('Error querying tabs:', error);
+					console.error('Error opening Obsidian URL:', error);
 					sendResponse({
 						success: false,
 						error: error instanceof Error ? error.message : String(error)
@@ -788,7 +779,7 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 			} else {
 				sendResponse({
 					success: false,
-					error: 'Missing URL'
+					error: 'Missing URL or selected tab'
 				});
 				return true;
 			}
@@ -865,17 +856,17 @@ const debouncedUpdateContextMenu = debounce(async (tabId: number) => {
 				},
 				{
 					id: 'copy-markdown-to-clipboard',
-					title: browser.i18n.getMessage('copyToClipboard'),
+					title: getMessage('copyToClipboard'),
 					contexts: ["page", "selection"]
 				},
 				{
 					id: isReaderMode ? "exit-reader" : "enter-reader",
-					title: isReaderMode ? browser.i18n.getMessage('disableReader') : browser.i18n.getMessage('readerOn'),
+					title: isReaderMode ? getMessage('disableReader') : getMessage('readerOn'),
 					contexts: ["page", "selection"]
 				},
 				{
 					id: isHighlighterMode ? "exit-highlighter" : "enter-highlighter",
-					title: isHighlighterMode ? browser.i18n.getMessage('disableHighlighter') : browser.i18n.getMessage('highlighterOn'),
+					title: isHighlighterMode ? getMessage('disableHighlighter') : getMessage('highlighterOn'),
 					contexts: ["page","image", "video", "audio"]
 				},
 				{
@@ -890,7 +881,7 @@ const debouncedUpdateContextMenu = debounce(async (tabId: number) => {
 				},
 				{
 					id: 'open-embedded',
-					title: browser.i18n.getMessage('openEmbedded'),
+					title: getMessage('openEmbedded'),
 					contexts: ["page", "selection"]
 				}
 			];
@@ -899,7 +890,7 @@ const debouncedUpdateContextMenu = debounce(async (tabId: number) => {
 		if (browserType === 'chrome') {
 			menuItems.push({
 				id: 'open-side-panel',
-				title: browser.i18n.getMessage('openSidePanel'),
+				title: getMessage('openSidePanel'),
 				contexts: ["page", "selection"]
 			});
 		}

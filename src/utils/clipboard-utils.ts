@@ -5,9 +5,10 @@ import browser from './browser-polyfill';
  * This is particularly useful in iframe contexts where the standard Clipboard API may be blocked.
  *
  * @param text - The text to copy to clipboard
+ * @param tabId - Selected tab for the content script fallback
  * @returns Promise that resolves to true if successful, false otherwise
  */
-export async function copyToClipboard(text: string): Promise<boolean> {
+export async function copyToClipboard(text: string, tabId?: number): Promise<boolean> {
 	try {
 		await navigator.clipboard.writeText(text);
 		return true;
@@ -18,7 +19,8 @@ export async function copyToClipboard(text: string): Promise<boolean> {
 	try {
 		const response = await browser.runtime.sendMessage({
 			action: 'copy-to-clipboard',
-			text: text
+			text,
+			tabId
 		}) as { success: boolean; error?: string } | undefined;
 
 		if (response && response.success) {

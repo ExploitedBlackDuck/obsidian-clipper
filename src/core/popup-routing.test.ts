@@ -55,7 +55,7 @@ test('a side panel without a resolved window ignores broadcasts', () => {
 const background = ts.createSourceFile('background.ts', readFileSync('src/background.ts', 'utf8'), ts.ScriptTarget.Latest, true);
 const routingBranches: string[] = [];
 function findRoutingBranches(node: ts.Node) {
-	if (ts.isIfStatement(node) && /^typedRequest\.action === "(?:sidePanelOpened|getActiveTab)"/.test(node.expression.getText(background))) {
+	if (ts.isIfStatement(node) && /^typedRequest\.action === ["'](?:sidePanelOpened|getActiveTab|getActiveTabAndToggleIframe|openObsidianUrl|copy-to-clipboard)["']/.test(node.expression.getText(background))) {
 		routingBranches.push(node.getText(background));
 		return;
 	}
@@ -70,14 +70,16 @@ function setupBackground() {
 	const sidePanelOpenWindows = new Set<number>();
 	const updateCurrentActiveTab = vi.fn();
 	const resolveActiveTab = vi.fn(async () => ({ id: 102 }));
-	const receive = new Function('sidePanelOpenWindows', 'updateCurrentActiveTab', 'resolveActiveTab', `
+	const routeMessageToTab = vi.fn(async () => ({ success: true }));
+	const openObsidianUrl = vi.fn(async () => {});
+	const receive = new Function('sidePanelOpenWindows', 'updateCurrentActiveTab', 'resolveActiveTab', 'routeMessageToTab', 'openObsidianUrl', `
 		return (typedRequest, sender, sendResponse) => {
 			${backgroundCode}
 		};
-	`)(sidePanelOpenWindows, updateCurrentActiveTab, resolveActiveTab) as (
+	`)(sidePanelOpenWindows, updateCurrentActiveTab, resolveActiveTab, routeMessageToTab, openObsidianUrl) as (
 		request: unknown, sender: unknown, respond: (value: unknown) => void,
 	) => void;
-	return { sidePanelOpenWindows, updateCurrentActiveTab, resolveActiveTab, receive };
+	return { sidePanelOpenWindows, updateCurrentActiveTab, resolveActiveTab, routeMessageToTab, openObsidianUrl, receive };
 }
 
 test('a native side panel registers and unregisters its own window without sender.tab', () => {
@@ -94,5 +96,31 @@ test('getActiveTab uses the host tab of an embedded view', () => {
 	const respond = vi.fn();
 	app.receive({ action: 'getActiveTab', windowId: 2 }, { tab: { id: 201, windowId: 1 } }, respond);
 	expect(respond).toHaveBeenCalledExactlyOnceWith({ tabId: 201 });
+	expect(app.resolveActiveTab).not.toHaveBeenCalled();
+});
+
+test('clip actions use the selected tab even when another window has focus', async () => {
+	const app = setupBackground();
+	const invoke = (request: unknown) => new Promise(resolve => app.receive(request, {}, resolve));
+	const url = 'obsidian://new?file=Synthetic';
+	await expect(invoke({ action: 'openObsidianUrl', url, tabId: 201 })).resolves.toEqual({ success: true });
+	await expect(invoke({ action: 'copy-to-clipboard', text: 'Synthetic', tabId: 201 })).resolves.toEqual({ success: true });
+	await expect(invoke({ action: 'getActiveTabAndToggleIframe', tabId: 201 })).resolves.toEqual({ success: true });
+	expect(app.openObsidianUrl).toHaveBeenCalledExactlyOnceWith(url, 201);
+	expect(app.routeMessageToTab.mock.calls).toEqual([
+		[201, { action: 'copy-text-to-clipboard', text: 'Synthetic' }],
+		[201, { action: 'toggle-iframe' }],
+	]);
+	expect(app.resolveActiveTab).not.toHaveBeenCalled();
+});
+
+test('a rejected selected-tab action cannot retarget to the focused window', async () => {
+	const app = setupBackground();
+	app.routeMessageToTab.mockRejectedValueOnce(new Error('Selected tab closed'));
+	const result = await new Promise(resolve => app.receive(
+		{ action: 'getActiveTabAndToggleIframe', tabId: 201 }, {}, resolve,
+	));
+	expect(result).toEqual({ success: false, error: 'Error: Selected tab closed' });
+	expect(app.routeMessageToTab).toHaveBeenCalledExactlyOnceWith(201, { action: 'toggle-iframe' });
 	expect(app.resolveActiveTab).not.toHaveBeenCalled();
 });

@@ -841,7 +841,7 @@ browser.commands.onCommand.addListener(async (command, tab) => {
 			const tabId = tab.id;
 			quickClipsInFlight.add(tabId);
 			try {
-				const surface = await openPopup();
+				const surface = await openPopup(tabId);
 				await triggerQuickClipWhenPopupReady(tabId, surface);
 			} catch (error) {
 				console.error("Quick clip failed:", error);
@@ -1159,12 +1159,13 @@ async function updateActionPopup(openBehavior?: Settings['openBehavior']): Promi
 let currentOpenBehavior: Settings['openBehavior'] = 'popup';
 
 // In reader/embedded mode, opens embedded iframe instead of popup.
-async function openPopup(): Promise<'popup' | 'iframe'> {
+async function openPopup(quickClipTabId?: number): Promise<'popup' | 'iframe'> {
 	if (currentOpenBehavior === 'reader' || currentOpenBehavior === 'embedded') {
 		const tabs = await browser.tabs.query({ active: true, currentWindow: true });
 		const tab = tabs[0];
-		if (tab?.id && tab.url && isValidUrl(tab.url) && !isBlankPage(tab.url)) {
-			await sendMessageToContentScript(tab.id, { action: "toggle-iframe" });
+		if (tab?.id && (quickClipTabId === undefined || tab.id === quickClipTabId) &&
+			tab.url && isValidUrl(tab.url) && !isBlankPage(tab.url)) {
+			await sendMessageToContentScript(tab.id, { action: quickClipTabId === undefined ? "toggle-iframe" : "open-iframe" });
 			return 'iframe';
 		}
 		// Fall through to popup if tab is invalid

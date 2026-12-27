@@ -257,7 +257,7 @@ function setupStorageListeners() {
 
 function setupMessageListeners() {
 	browser.runtime.onMessage.addListener((request: any, sender: browser.Runtime.MessageSender, sendResponse: (response?: any) => void) => {
-		const isQuickClipTarget = !isSidePanel && currentTabId !== undefined &&
+		const isQuickClipTarget = (!isSidePanel || isIframe) && currentTabId !== undefined &&
 			request.tabId === currentTabId && request.surface === (isIframe ? 'iframe' : 'popup');
 		if (request.action === "isPopupReady") {
 			if (isQuickClipTarget) sendResponse({ ready: readyTabId === currentTabId });
@@ -762,7 +762,7 @@ async function populateFields(tabId: number, { checkTemplateTriggers = true, reb
 				extractedData.language || '',
 				extractedData.metaTags
 			);
-			if (initializedContent) {
+			if (initializedContent && currentTemplate && Array.isArray(currentTemplate.properties)) {
 				currentVariables = initializedContent.currentVariables;
 				console.log('Updated currentVariables:', currentVariables);
 				await fillTemplateFieldValues(

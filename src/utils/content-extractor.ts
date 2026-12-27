@@ -44,6 +44,7 @@ function normalizeText(html: string): string {
 }
 
 interface ContentResponse {
+	documentTimeOrigin?: number;
 	content: string;
 	selectedHtml: string;
 	extractedContent: ExtractedContent;

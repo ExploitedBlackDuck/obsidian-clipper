@@ -358,6 +358,7 @@ async function setupReaderPageMessageHandler(articleUrl: string, defuddleResult:
 	const myTabId = currentTab?.id;
 
 	const cachedContent = {
+		documentTimeOrigin: performance.timeOrigin,
 		content: defuddleResult.content || '',
 		title: defuddleResult.title || '',
 		author: defuddleResult.author || '',

@@ -23,7 +23,7 @@ import { sanitizeFileName } from '../utils/string-utils';
 import { saveFile } from '../utils/file-utils';
 import { translatePage, getMessage, setupLanguageAndDirection } from '../utils/i18n';
 import { formatPropertyValue } from '../utils/shared';
-import { createEditedFields, setEditedFieldsPage, keepEditedValue } from '../utils/edited-fields';
+import { createEditedFields, getDraftPageKey, setEditedFieldsPage, keepEditedValue } from '../utils/edited-fields';
 
 interface ReaderModeResponse {
 	success: boolean;
@@ -37,22 +37,15 @@ let currentVariables: { [key: string]: string } = {};
 let currentTabId: number | undefined;
 let lastSelectedVault: string | null = null;
 const editedFields = createEditedFields();
+let refreshSequence = 0;
+let requestedPage: string | undefined;
+let pendingTemplate: Template | undefined;
+let displayedPage: string | undefined;
+let displayedTemplate: Template | null = null;
 
 const isSidePanel = window.location.pathname.includes('side-panel.html');
 const urlParams = new URLSearchParams(window.location.search);
 const isIframe = urlParams.get('context') === 'iframe';
-
-// Memoize compileTemplate with a short expiration and URL-sensitive key
-const memoizedCompileTemplate = memoizeWithExpiration(
-	async (tabId: number, template: string, variables: { [key: string]: string }, currentUrl: string) => {
-		return compileTemplate(tabId, template, variables, currentUrl);
-	},
-	{
-		expirationMs: 5000,
-		keyFn: (tabId: number, template: string, variables: { [key: string]: string }, currentUrl: string) =>
-			`${tabId}-${template}-${currentUrl}`
-	}
-);
 
 // Memoize generateFrontmatter with a longer expiration
 const memoizedGenerateFrontmatter = memoizeWithExpiration(
@@ -240,8 +233,7 @@ async function initializeExtension(tabId: number) {
 const debouncedHighlightRefresh = debounce(() => {
 	if (currentTabId !== undefined) {
 		memoizedExtractPageContent.clear();
-		memoizedCompileTemplate.clear();
-		refreshFields(currentTabId, { checkTemplateTriggers: false, rebuildSkeleton: false });
+		refreshFields(currentTabId);
 	}
 }, 300);
 
@@ -272,6 +264,13 @@ function setupMessageListeners() {
 		} else if (request.action === "activeTabChanged") {
 			// Only handle active tab changes if we're in side panel mode, not iframe mode
 			if (!isIframe) {
+				if (currentTabId !== request.tabId) {
+					editedFields.values.clear();
+					requestedPage = undefined;
+					pendingTemplate = undefined;
+					displayedPage = undefined;
+				}
+				refreshSequence++;
 				currentTabId = request.tabId;
 				if (request.isRestrictedUrl) {
 					showError('pageCannotBeClipped');
@@ -429,7 +428,7 @@ function setupEventListeners(tabId: number) {
 	const noteNameField = document.getElementById('note-name-field') as HTMLTextAreaElement;
 	if (noteNameField) {
 		noteNameField.addEventListener('input', () => adjustNoteNameHeight(noteNameField));
-		noteNameField.addEventListener('input', () => editedFields.values.set(noteNameField.id, noteNameField.value));
+		noteNameField.addEventListener('input', () => editedFields.values.set('note-name', noteNameField.value));
 		noteNameField.addEventListener('keydown', function(e) {
 			if (e.key === 'Enter' && !e.shiftKey) {
 				e.preventDefault();
@@ -665,7 +664,9 @@ async function waitForInterpreter(interpretBtn: HTMLButtonElement): Promise<void
 	});
 }
 
-async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebuildSkeleton = true }: { checkTemplateTriggers?: boolean; rebuildSkeleton?: boolean } = {}) {
+async function refreshFields(tabId: number) {
+	const sequence = ++refreshSequence;
+	const isCurrent = () => sequence === refreshSequence && tabId === currentTabId;
 	if (templates.length === 0) {
 		console.warn('No templates available');
 		showError('noTemplates');
@@ -674,6 +675,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 
 	try {
 		const tab = await getTabInfo(tabId);
+		if (!isCurrent()) return;
 		if (!tab.url || isBlankPage(tab.url)) {
 			showError('pageCannotBeClipped');
 			return;
@@ -687,32 +689,24 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 			return;
 		}
 
-		// Start content extraction (don't await yet)
-		const extractionPromise = memoizedExtractPageContent(tabId);
-
-		// Match URL/regex triggers immediately (schema triggers will await extraction)
-		if (checkTemplateTriggers) {
-			const getSchemaOrgData = async () => {
-				const data = await extractionPromise;
-				return data?.schemaOrgData;
-			};
-
-			const matchedTemplate = await findMatchingTemplate(tab.url, getSchemaOrgData);
-			if (matchedTemplate) {
-				console.log('Matched template:', matchedTemplate);
-				currentTemplate = matchedTemplate;
-				updateTemplateDropdown();
-			}
+		const pageWithoutDocument = getDraftPageKey(tabId, tab.url);
+		if (requestedPage !== undefined && requestedPage !== pageWithoutDocument) {
+			editedFields.values.clear();
+			pendingTemplate = undefined;
 		}
+		requestedPage = pageWithoutDocument;
 
-		if (rebuildSkeleton) {
-			buildTemplateFieldsSkeleton(currentTemplate);
-			setupMetadataToggle();
-		}
-
-		const extractedData = await extractionPromise;
+		// A refresh needs the current document, even after a same-URL reload.
+		const extractedData = await extractPageContent(tabId);
+		if (!isCurrent()) return;
 		if (extractedData) {
 			const currentUrl = tab.url;
+			const page = getDraftPageKey(tabId, currentUrl, extractedData.documentTimeOrigin);
+			let template = pendingTemplate ?? currentTemplate;
+			if (!pendingTemplate && page !== displayedPage) {
+				template = await findMatchingTemplate(currentUrl, async () => extractedData.schemaOrgData) || template;
+				if (!isCurrent()) return;
+			}
 
 			const initializedContent = await initializePageContent(
 				extractedData.content,
@@ -733,18 +727,16 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 				extractedData.language || '',
 				extractedData.metaTags
 			);
-			if (initializedContent) {
-				currentVariables = initializedContent.currentVariables;
-				console.log('Updated currentVariables:', currentVariables);
+			if (!isCurrent()) return;
+			if (initializedContent && template) {
 				await fillTemplateFieldValues(
 					tabId,
-					currentTemplate,
+					currentUrl,
+					page,
+					template,
 					initializedContent.currentVariables,
-					extractedData.schemaOrgData
+					isCurrent
 				);
-
-				// Update variables panel if it's open
-				updateVariablesPanel(currentTemplate, currentVariables);
 			} else {
 				throw new Error('Unable to initialize page content.');
 			}
@@ -752,6 +744,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 			throw new Error('Unable to extract page content.');
 		}
 	} catch (error) {
+		if (!isCurrent()) return;
 		console.error('Error refreshing fields:', error);
 		const errorMessage = error instanceof Error ? error.message : 'An unknown error occurred';
 		showError(errorMessage);
@@ -829,7 +822,7 @@ function buildTemplateFieldsSkeleton(template: Template | null) {
 			inputElement.setAttribute('data-template-value', property.value);
 			inputElement.type = propertyType === 'checkbox' ? 'checkbox' : 'text';
 			inputElement.addEventListener('input', () => {
-				editedFields.values.set(inputElement.id, inputElement.type === 'checkbox' ? inputElement.checked : inputElement.value);
+				editedFields.values.set(`property:${property.name}`, inputElement.type === 'checkbox' ? inputElement.checked : inputElement.value);
 			});
 
 			metadataPropertyValue.appendChild(inputElement);
@@ -896,29 +889,37 @@ function buildTemplateFieldsSkeleton(template: Template | null) {
 	}
 }
 
-async function fillTemplateFieldValues(currentTabId: number, template: Template | null, variables: { [key: string]: string }, schemaOrgData?: any) {
-	if (!template) return;
-
-	const currentUrl = currentTabId ? (await getTabInfo(currentTabId)).url || '' : '';
-
-	currentVariables = variables;
-
-	// Keep what the user typed when the same page is filled again
-	setEditedFieldsPage(editedFields, `${currentTabId}-${currentUrl}`);
-
+async function fillTemplateFieldValues(tabId: number, currentUrl: string, page: string, template: Template, variables: { [key: string]: string }, isCurrent: () => boolean) {
 	if (!Array.isArray(template.properties)) return;
 
 	// Compile all templates in parallel
 	const [compiledPropertyValues, formattedNoteName, formattedPath, formattedContent] = await Promise.all([
 		Promise.all(template.properties.map(property =>
-			memoizedCompileTemplate(currentTabId!, unescapeValue(property.value), variables, currentUrl)
+			compileTemplate(tabId, unescapeValue(property.value), variables, currentUrl)
 		)),
-		memoizedCompileTemplate(currentTabId!, template.noteNameFormat, variables, currentUrl),
-		memoizedCompileTemplate(currentTabId!, template.path, variables, currentUrl),
+		compileTemplate(tabId, template.noteNameFormat, variables, currentUrl),
+		compileTemplate(tabId, template.path, variables, currentUrl),
 		template.noteContentFormat
-			? memoizedCompileTemplate(currentTabId!, template.noteContentFormat, variables, currentUrl)
+			? compileTemplate(tabId, template.noteContentFormat, variables, currentUrl)
 			: Promise.resolve('')
 	]);
+	if (!isCurrent()) return;
+	// The tab can navigate without an accompanying popup message. Verify the
+	// snapshot before committing, but keep using the original URL for the fill.
+	const liveTab = await getTabInfo(tabId);
+	if (!isCurrent() || getDraftPageKey(tabId, liveTab.url) !== getDraftPageKey(tabId, currentUrl)) return;
+
+	setEditedFieldsPage(editedFields, JSON.stringify([page, template.id]));
+	currentTemplate = template;
+	pendingTemplate = undefined;
+	currentVariables = variables;
+	updateTemplateDropdown();
+	if (displayedPage !== page || displayedTemplate !== template) {
+		buildTemplateFieldsSkeleton(template);
+		setupMetadataToggle();
+	}
+	displayedPage = page;
+	displayedTemplate = template;
 
 	// Fill property values into existing DOM elements
 	for (let i = 0; i < template.properties.length; i++) {
@@ -933,15 +934,15 @@ async function fillTemplateFieldValues(currentTabId: number, template: Template 
 		value = formatPropertyValue(value, propertyType, property.value);
 
 		if (propertyType === 'checkbox') {
-			inputElement.checked = keepEditedValue(editedFields, property.name, value === 'true');
+			inputElement.checked = keepEditedValue(editedFields, `property:${property.name}`, value === 'true');
 		} else {
-			inputElement.value = keepEditedValue(editedFields, property.name, value);
+			inputElement.value = keepEditedValue(editedFields, `property:${property.name}`, value);
 		}
 	}
 
 	const noteNameField = document.getElementById('note-name-field') as HTMLTextAreaElement;
 	if (noteNameField) {
-		noteNameField.value = keepEditedValue(editedFields, noteNameField.id, formattedNoteName.trim());
+		noteNameField.value = keepEditedValue(editedFields, 'note-name', formattedNoteName.trim());
 		adjustNoteNameHeight(noteNameField);
 	}
 
@@ -954,9 +955,11 @@ async function fillTemplateFieldValues(currentTabId: number, template: Template 
 	if (noteContentField) {
 		noteContentField.value = template.noteContentFormat ? formattedContent : '';
 	}
+	updateVariablesPanel(template, variables);
 
 	if (generalSettings.interpreterEnabled) {
-		await initializeInterpreter(template, variables, currentTabId!, currentUrl);
+		await initializeInterpreter(template, variables, tabId, currentUrl);
+		if (!isCurrent()) return;
 
 		const promptVariables = collectPromptVariables(template);
 
@@ -969,13 +972,15 @@ async function fillTemplateFieldValues(currentTabId: number, template: Template 
 				if (!modelConfig) {
 					throw new Error(`Model configuration not found for ${selectedModelId}`);
 				}
-				await handleInterpreterUI(template, variables, currentTabId!, currentUrl, modelConfig);
+				await handleInterpreterUI(template, variables, tabId, currentUrl, modelConfig);
+				if (!isCurrent()) return;
 
 				if (interpretBtn) {
 					interpretBtn.classList.add('done');
 					interpretBtn.disabled = true;
 				}
 			} catch (error) {
+				if (!isCurrent()) return;
 				console.error('Error auto-processing with interpreter:', error);
 				const interpretBtn = document.getElementById('interpret-btn') as HTMLButtonElement;
 				if (interpretBtn) {
@@ -986,7 +991,7 @@ async function fillTemplateFieldValues(currentTabId: number, template: Template 
 	}
 
 	if (isDebugMode()) {
-		const replacedTemplate = await getReplacedTemplate(template, variables, currentTabId!, currentUrl);
+		const replacedTemplate = await getReplacedTemplate(template, variables, tabId, currentUrl);
 		debugLog('Variables', 'Current template with replaced variables:', JSON.stringify(replacedTemplate, null, 2));
 	}
 }
@@ -1105,9 +1110,9 @@ function refreshPopup() {
 }
 
 function handleTemplateChange(templateId: string) {
-	currentTemplate = templates.find(t => t.id === templateId) || templates[0];
+	pendingTemplate = templates.find(t => t.id === templateId) || templates[0];
 	editedFields.values.clear();
-	refreshFields(currentTabId!, { checkTemplateTriggers: false });
+	if (currentTabId !== undefined) void refreshFields(currentTabId);
 }
 
 function setReaderButtonState(isActive: boolean) {

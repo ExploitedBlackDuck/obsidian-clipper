@@ -88,6 +88,7 @@ declare global {
 	browser.runtime.sendMessage({ action: "contentScriptLoaded" });
 
 	interface ContentResponse {
+		documentTimeOrigin: number;
 		content: string;
 		selectedHtml: string;
 		extractedContent: { [key: string]: string };
@@ -270,6 +271,7 @@ declare global {
 				const cleanedHtml = doc.documentElement.outerHTML;
 
 				const response: ContentResponse = {
+					documentTimeOrigin: performance.timeOrigin,
 					author: defuddled.author,
 					content: defuddled.content,
 					description: defuddled.description,

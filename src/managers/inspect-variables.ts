@@ -7,6 +7,7 @@ import { copyToClipboard } from '../utils/clipboard-utils';
 let variablesPanel: HTMLElement;
 let currentTemplate: Template | null;
 let currentVariables: { [key: string]: string };
+let currentVariablesTabId: number | undefined;
 let isPanelOpen: boolean = false;
 let currentSearchTerm: string = '';
 
@@ -49,15 +50,17 @@ function populateVariableList(container: HTMLElement, variables: { [key: string]
 	});
 }
 
-export function initializeVariablesPanel(panel: HTMLElement, template: Template | null, variables: { [key: string]: string }) {
+export function initializeVariablesPanel(panel: HTMLElement, template: Template | null, variables: { [key: string]: string }, tabId?: number) {
 	variablesPanel = panel;
 	currentTemplate = template;
 	currentVariables = variables;
+	currentVariablesTabId = tabId;
 }
 
-export function updateVariablesPanel(template: Template | null, variables: { [key: string]: string }) {
+export function updateVariablesPanel(template: Template | null, variables: { [key: string]: string }, tabId: number) {
 	currentTemplate = template;
 	currentVariables = variables;
+	currentVariablesTabId = tabId;
 	if (isPanelOpen) {
 		showVariables(true);
 	}
@@ -161,6 +164,7 @@ function handleVariableSearch() {
 	const searchInput = document.getElementById('variables-search') as HTMLInputElement;
 	currentSearchTerm = searchInput ? searchInput.value.trim().toLowerCase() : '';
 	const variableItems = variablesPanel.querySelectorAll('.variable-item');
+	const tabId = currentVariablesTabId;
 
 	variableItems.forEach((item: Element) => {
 		const htmlItem = item as HTMLElement;
@@ -187,7 +191,7 @@ function handleVariableSearch() {
 		key.addEventListener('click', function() {
 			const variableName = this.getAttribute('data-variable');
 			if (variableName) {
-				copyToClipboard(variableName).then(success => {
+				copyToClipboard(variableName, tabId).then(success => {
 					if (success) {
 						const originalText = this.textContent;
 						this.textContent = getMessage('copied');

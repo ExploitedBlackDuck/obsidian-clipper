@@ -12,6 +12,7 @@ import { saveFile } from './utils/file-utils';
 import { debugLog } from './utils/debug';
 import { updateSidebarWidth, addResizeHandle, cleanupResizeHandlers } from './utils/iframe-resize';
 import { parseForClip } from './utils/clip-utils';
+import { copyTextInDocument } from './utils/clipboard-utils';
 
 declare global {
 	interface Window {
@@ -138,17 +139,7 @@ declare global {
 		}
 
 		if (request.action === "copy-text-to-clipboard") {
-			const textArea = document.createElement("textarea");
-			textArea.value = request.text;
-			document.body.appendChild(textArea);
-			textArea.select();
-			try {
-				document.execCommand('copy');
-				sendResponse({success: true});
-			} catch (err) {
-				sendResponse({success: false});
-			}
-			document.body.removeChild(textArea);
+			sendResponse({ success: copyTextInDocument(request.text) });
 			return true;
 		}
 

@@ -124,3 +124,43 @@ test('a rejected selected-tab action cannot retarget to the focused window', asy
 	expect(app.routeMessageToTab).toHaveBeenCalledExactlyOnceWith(201, { action: 'toggle-iframe' });
 	expect(app.resolveActiveTab).not.toHaveBeenCalled();
 });
+
+test('an embedded toggle without a selected-tab acknowledgement reports failure', async () => {
+	const app = setupBackground();
+	app.routeMessageToTab.mockResolvedValueOnce({ success: false });
+	const result = await new Promise(resolve => app.receive(
+		{ action: 'getActiveTabAndToggleIframe', tabId: 201 }, {}, resolve,
+	));
+	expect(result).toEqual({ success: false, error: 'Selected tab did not confirm the toggle' });
+	expect(app.resolveActiveTab).not.toHaveBeenCalled();
+});
+
+test('Reader responds to clipboard fallback only for its own tab', async () => {
+	const reader = ts.createSourceFile('reader-view.ts', readFileSync('src/core/reader-view.ts', 'utf8'), ts.ScriptTarget.Latest, true);
+	const handler = reader.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'setupReaderPageMessageHandler');
+	if (!handler) throw new Error('Reader message listener not found');
+	const compiled = ts.transpileModule(handler.getText(reader), {
+		compilerOptions: { target: ts.ScriptTarget.ES2020 },
+	}).outputText;
+	let receive!: (request: unknown, sender: unknown, respond: (value: unknown) => void) => boolean | undefined;
+	const browser = {
+		tabs: { getCurrent: async () => ({ id: 201 }) },
+		runtime: { onMessage: { addListener(listener: typeof receive) { receive = listener; } } },
+	};
+	const copyTextInDocument = vi.fn(() => false);
+	const install = new Function('browser', 'navigator', 'copyTextInDocument', `
+		let readerPageMessageListener;
+		const getDomain = () => 'example.test';
+		${compiled}
+		return setupReaderPageMessageHandler;
+	`)(browser, { clipboard: { writeText: vi.fn().mockRejectedValue(new Error('Copy denied')) } }, copyTextInDocument);
+	await install('https://example.test/article', {});
+	const message = { action: 'copy-text-to-clipboard', text: 'Synthetic Reader selection' };
+	const wrongWindow = vi.fn();
+	expect(receive({ action: 'extensionPageMessage', targetTabId: 102, message }, {}, wrongWindow)).toBeUndefined();
+	expect(wrongWindow).not.toHaveBeenCalled();
+	expect(copyTextInDocument).not.toHaveBeenCalled();
+	const result = await new Promise(resolve => receive({ action: 'extensionPageMessage', targetTabId: 201, message }, {}, resolve));
+	expect(result).toEqual({ success: false });
+	expect(copyTextInDocument).toHaveBeenCalledExactlyOnceWith(message.text);
+});

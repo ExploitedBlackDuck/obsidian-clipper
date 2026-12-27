@@ -8,6 +8,7 @@ import { extractContentBySelector as extractContentBySelectorShared } from '../u
 import { setPageUrl, setPageTitle, updatePageDomainSettings, getHighlights, repositionHighlights } from '../utils/highlighter';
 import { throttle } from '../utils/throttle';
 import { loadSettings } from '../utils/storage-utils';
+import { copyTextInDocument } from '../utils/clipboard-utils';
 import Defuddle from 'defuddle';
 
 type MessageListener = (request: any, sender: any, sendResponse: (response?: any) => void) => true | undefined;
@@ -407,6 +408,18 @@ async function setupReaderPageMessageHandler(articleUrl: string, defuddleResult:
 		if (message.action === 'toggle-iframe') {
 			Reader.toggleReaderPageIframe(document);
 			sendResponse({ success: true });
+			return true;
+		}
+
+		if (message.action === 'copy-text-to-clipboard') {
+			(async () => {
+				try {
+					await navigator.clipboard.writeText(message.text);
+					sendResponse({ success: true });
+				} catch {
+					sendResponse({ success: copyTextInDocument(message.text) });
+				}
+			})();
 			return true;
 		}
 

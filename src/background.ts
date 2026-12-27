@@ -429,7 +429,7 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 			// Use content script to copy to clipboard
 			const selectedTabId = typedRequest.tabId ?? sender.tab?.id;
 			(async () => {
-				const tabId = selectedTabId ?? (await resolveActiveTab())?.id;
+				const tabId = selectedTabId ?? (await resolveActiveTab(typedRequest.windowId))?.id;
 				if (tabId !== undefined) {
 					try {
 						const response = await routeMessageToTab(tabId, {
@@ -602,7 +602,9 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 				sendResponse({success: false, error: 'Missing selected tab'});
 			} else {
 				routeMessageToTab(tabId, { action: "toggle-iframe" })
-					.then(() => sendResponse({success: true}))
+					.then(response => sendResponse(response?.success
+						? {success: true}
+						: {success: false, error: response?.error || 'Selected tab did not confirm the toggle'}))
 					.catch(error => sendResponse({success: false, error: String(error)}));
 			}
 			return true;

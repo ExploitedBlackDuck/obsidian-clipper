@@ -1,5 +1,19 @@
 import browser from './browser-polyfill';
 
+export function copyTextInDocument(text: string, doc = document): boolean {
+	const field = doc.createElement('textarea');
+	field.value = text;
+	doc.body.appendChild(field);
+	try {
+		field.select();
+		return doc.execCommand('copy');
+	} catch {
+		return false;
+	} finally {
+		field.remove();
+	}
+}
+
 /**
  * Attempts to copy text to clipboard using multiple fallback methods.
  * This is particularly useful in iframe contexts where the standard Clipboard API may be blocked.
@@ -17,10 +31,19 @@ export async function copyToClipboard(text: string, tabId?: number): Promise<boo
 	}
 
 	try {
+		let windowId: number | undefined;
+		if (tabId === undefined) {
+			try {
+				windowId = (await browser.windows.getCurrent()).id;
+			} catch {
+				// Content contexts can still use the host tab from the message sender.
+			}
+		}
 		const response = await browser.runtime.sendMessage({
 			action: 'copy-to-clipboard',
 			text,
-			tabId
+			tabId,
+			windowId
 		}) as { success: boolean; error?: string } | undefined;
 
 		if (response && response.success) {

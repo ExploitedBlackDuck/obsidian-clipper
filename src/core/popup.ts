@@ -33,6 +33,7 @@ let loadedSettings: Settings;
 let currentTemplate: Template | null = null;
 let templates: Template[] = [];
 let currentVariables: { [key: string]: string } = {};
+let currentVariablesTabId: number | undefined;
 let currentTabId: number | undefined;
 let currentWindowId: number | undefined;
 let lastSelectedVault: string | null = null;
@@ -394,7 +395,7 @@ document.addEventListener('DOMContentLoaded', async function() {
 				// DOM-dependent initializations
 				updateVaultDropdown(loadedSettings.vaults);
 				populateTemplateDropdown();
-				setupEventListeners(currentTabId);
+				setupEventListeners();
 				await initializeUI();
 
 				determineMainAction();
@@ -422,7 +423,7 @@ document.addEventListener('DOMContentLoaded', async function() {
 	}
 });
 
-function setupEventListeners(tabId: number) {
+function setupEventListeners() {
 	const templateDropdown = document.getElementById('template-select') as HTMLSelectElement;
 	if (templateDropdown) {
 		templateDropdown.addEventListener('change', function(this: HTMLSelectElement) {
@@ -442,7 +443,9 @@ function setupEventListeners(tabId: number) {
 
 	const highlighterModeButton = document.getElementById('highlighter-mode');
 	if (highlighterModeButton) {
-		highlighterModeButton.addEventListener('click', () => toggleHighlighterMode(tabId));
+		highlighterModeButton.addEventListener('click', () => {
+			if (currentTabId !== undefined) void toggleHighlighterMode(currentTabId);
+		});
 	}
 
 	const embeddedModeButton = document.getElementById('embedded-mode');
@@ -451,7 +454,7 @@ function setupEventListeners(tabId: number) {
 				try {
 					const response = await browser.runtime.sendMessage({ action: "getActiveTabAndToggleIframe", tabId: currentTabId }) as { success?: boolean; error?: string };
 					if (!response?.success) throw new Error(response?.error || 'Failed to open embedded clipper');
-					setTimeout(() => window.close(), 50);
+					if (!isIframe && !isSidePanel) setTimeout(() => window.close(), 50);
 				} catch (error) {
 					console.error('Error toggling embedded iframe:', error);
 					showError('pleaseReload');
@@ -587,8 +590,10 @@ function setupEventListeners(tabId: number) {
 
 	const readerModeButton = document.getElementById('reader-mode');
 	if (readerModeButton) {
-		readerModeButton.addEventListener('click', () => toggleReaderMode(tabId));
-		checkReaderModeState(tabId);
+		readerModeButton.addEventListener('click', () => {
+			if (currentTabId !== undefined) void toggleReaderMode(currentTabId);
+		});
+		if (currentTabId !== undefined) void checkReaderModeState(currentTabId);
 	}
 }
 
@@ -609,7 +614,7 @@ async function initializeUI() {
 		showMoreActionsButton.addEventListener('click', async (e) => {
 			e.preventDefault();
 			// Initialize the variables panel with the latest data
-			initializeVariablesPanel(variablesPanel, currentTemplate, currentVariables);
+			initializeVariablesPanel(variablesPanel, currentTemplate, currentVariables, currentVariablesTabId);
 			await showVariables();
 		});
 	}
@@ -742,6 +747,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 			);
 			if (initializedContent) {
 				currentVariables = initializedContent.currentVariables;
+				currentVariablesTabId = tabId;
 				console.log('Updated currentVariables:', currentVariables);
 				await fillTemplateFieldValues(
 					tabId,
@@ -751,7 +757,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 				);
 
 				// Update variables panel if it's open
-				updateVariablesPanel(currentTemplate, currentVariables);
+				updateVariablesPanel(currentTemplate, initializedContent.currentVariables, tabId);
 			} else {
 				throw new Error('Unable to initialize page content.');
 			}

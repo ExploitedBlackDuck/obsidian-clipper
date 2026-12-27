@@ -1,16 +1,12 @@
 import browser from './browser-polyfill';
 
-let currentActiveTabId: number | undefined;
-let currentWindowId: number | undefined;
-
 export async function updateCurrentActiveTab(windowId: number) {
 	const tabs = await browser.tabs.query({ active: true, windowId: windowId });
 	if (tabs[0] && tabs[0].id && tabs[0].url) {
-		currentActiveTabId = tabs[0].id;
-		currentWindowId = windowId;
 		browser.runtime.sendMessage({
 			action: "activeTabChanged",
-			tabId: currentActiveTabId,
+			windowId,
+			tabId: tabs[0].id,
 			url: tabs[0].url,
 			isValidUrl: isValidUrl(tabs[0].url),
 			isBlankPage: isBlankPage(tabs[0].url),
@@ -23,7 +19,7 @@ export async function updateCurrentActiveTab(windowId: number) {
 // meaningless in a service worker, so use the caller's windowId when known and
 // otherwise the last focused window. Never fall back to an arbitrary window.
 export async function resolveActiveTab(windowId?: number) {
-	const query = typeof windowId === 'number'
+	const query = typeof windowId === 'number' && windowId >= 0
 		? { active: true, windowId }
 		: { active: true, lastFocusedWindow: true };
 	const tabs = await browser.tabs.query(query);

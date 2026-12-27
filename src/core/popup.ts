@@ -34,6 +34,7 @@ let currentTemplate: Template | null = null;
 let templates: Template[] = [];
 let currentVariables: { [key: string]: string } = {};
 let currentTabId: number | undefined;
+let currentWindowId: number | undefined;
 let lastSelectedVault: string | null = null;
 
 const isSidePanel = window.location.pathname.includes('side-panel.html');
@@ -259,8 +260,7 @@ function setupMessageListeners() {
 				}
 			}
 		} else if (request.action === "activeTabChanged") {
-			// Only handle active tab changes if we're in side panel mode, not iframe mode
-			if (!isIframe) {
+			if (isSidePanel && !isIframe && currentWindowId !== undefined && request.windowId === currentWindowId) {
 				currentTabId = request.tabId;
 				if (request.isRestrictedUrl) {
 					showError('pageCannotBeClipped');
@@ -292,13 +292,13 @@ document.addEventListener('DOMContentLoaded', async function() {
 
 	try {
 		// Get the active tab via background script to handle Firefox compatibility
-		let windowId: number | undefined;
 		try {
-			windowId = (await browser.windows.getCurrent()).id;
+			const windowId = (await browser.windows.getCurrent()).id;
+			if (windowId !== undefined && windowId >= 0) currentWindowId = windowId;
 		} catch {
 			// windows API unavailable (e.g. embedded iframe); background falls back to the last focused window
 		}
-		const response = await browser.runtime.sendMessage({ action: "getActiveTab", windowId }) as { tabId?: number; error?: string };
+		const response = await browser.runtime.sendMessage({ action: "getActiveTab", windowId: currentWindowId }) as { tabId?: number; error?: string };
 		if (!response || response.error || !response.tabId) {
 			showError(getMessage('pleaseReload'));
 			return;
@@ -602,11 +602,12 @@ async function initializeUI() {
 		});
 	}
 
-	if (isSidePanel) {
-		browser.runtime.sendMessage({ action: "sidePanelOpened" });
+	if (isSidePanel && !isIframe && currentWindowId !== undefined) {
+		const windowId = currentWindowId;
+		browser.runtime.sendMessage({ action: "sidePanelOpened", windowId });
 		
 		window.addEventListener('unload', () => {
-			browser.runtime.sendMessage({ action: "sidePanelClosed" });
+			browser.runtime.sendMessage({ action: "sidePanelClosed", windowId });
 		});
 	}
 }

@@ -396,7 +396,7 @@ browser.runtime.onMessage.addListener((request: unknown) => {
 
 browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime.MessageSender, sendResponse: (response?: any) => void): true | undefined => {
 	if (typeof request === 'object' && request !== null) {
-		const typedRequest = request as { action: string; isActive?: boolean; hasHighlights?: boolean; tabId?: number; text?: string; section?: string; readerUrl?: string; url?: string };
+		const typedRequest = request as { action: string; isActive?: boolean; hasHighlights?: boolean; tabId?: number; windowId?: number; text?: string; section?: string; readerUrl?: string; url?: string };
 
 		if (typedRequest.action === 'loadContentScriptForHighlights') {
 			const tabId = sender.tab?.id;
@@ -485,16 +485,15 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 			return true;
 		}
 
-		if (typedRequest.action === "sidePanelOpened") {
-			if (sender.tab && sender.tab.windowId) {
-				sidePanelOpenWindows.add(sender.tab.windowId);
-				updateCurrentActiveTab(sender.tab.windowId);
-			}
-		}
-
-		if (typedRequest.action === "sidePanelClosed") {
-			if (sender.tab && sender.tab.windowId) {
-				sidePanelOpenWindows.delete(sender.tab.windowId);
+		if (typedRequest.action === "sidePanelOpened" || typedRequest.action === "sidePanelClosed") {
+			const { windowId } = typedRequest;
+			if (typeof windowId === 'number' && windowId >= 0) {
+				if (typedRequest.action === "sidePanelOpened") {
+					sidePanelOpenWindows.add(windowId);
+					updateCurrentActiveTab(windowId);
+				} else {
+					sidePanelOpenWindows.delete(windowId);
+				}
 			}
 		}
 
@@ -619,8 +618,11 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 		}
 
 		if (typedRequest.action === "getActiveTab") {
-			const windowId = (request as { windowId?: number }).windowId;
-			resolveActiveTab(windowId).then(currentTab => {
+			if (sender.tab?.id !== undefined) {
+				sendResponse({tabId: sender.tab.id});
+				return;
+			}
+			resolveActiveTab(typedRequest.windowId).then(currentTab => {
 				if (currentTab && currentTab.id) {
 					sendResponse({tabId: currentTab.id});
 				} else {
@@ -927,9 +929,8 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
 		await toggleReaderModeInTab(tab.id);
 	} else if (info.menuItemId === 'open-embedded' && tab && tab.id) {
 		await sendMessageToContentScript(tab.id, { action: "toggle-iframe" });
-	} else if (info.menuItemId === 'open-side-panel' && tab && tab.id && tab.windowId) {
-		chrome.sidePanel.open({ tabId: tab.id });
-		sidePanelOpenWindows.add(tab.windowId);
+	} else if (info.menuItemId === 'open-side-panel' && tab?.id) {
+		await chrome.sidePanel.open({ tabId: tab.id });
 		await ensureContentScriptLoadedInBackground(tab.id);
 	} else if (info.menuItemId === 'copy-markdown-to-clipboard' && tab && tab.id) {
 		await sendMessageToContentScript(tab.id, { action: "copyMarkdownToClipboard" });
@@ -949,7 +950,7 @@ async function setupTabListeners() {
 	if (['chrome', 'brave', 'edge'].includes(browserType)) {
 		browser.tabs.onActivated.addListener(handleTabChange);
 		browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-			if (changeInfo.status === 'complete') {
+			if (changeInfo.status === 'complete' && tab.active) {
 				handleTabChange({ tabId, windowId: tab.windowId });
 			}
 		});
@@ -964,7 +965,7 @@ const debouncedPaintHighlights = debounce(async (tabId: number) => {
 }, 250);
 
 async function handleTabChange(activeInfo: { tabId: number; windowId?: number }) {
-	if (activeInfo.windowId && await isSidePanelOpen(activeInfo.windowId)) {
+	if (activeInfo.windowId !== undefined && await isSidePanelOpen(activeInfo.windowId)) {
 		updateCurrentActiveTab(activeInfo.windowId);
 		await debouncedPaintHighlights(activeInfo.tabId);
 	}

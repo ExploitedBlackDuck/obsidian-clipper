@@ -2028,7 +2028,7 @@ export class Reader {
 			let footer: HTMLElement;
 
 			// Flatten shadow DOM before cloning (cloneNode doesn't copy shadow DOM)
-			await flattenShadowDomUtil(doc);
+			await flattenShadowDomUtil(doc, 3000);
 
 			// Clone document and start Defuddle before the view transition
 			// so content extraction runs during the crossfade animation

@@ -1,6 +1,6 @@
 import browser from './browser-polyfill';
 
-export function flattenShadowDom(doc: Document): Promise<void> {
+export function flattenShadowDom(doc: Document, timeoutMs?: number): Promise<void> {
 	let found = false;
 	const all = doc.querySelectorAll('*');
 	for (let i = 0; i < all.length; i++) {
@@ -14,14 +14,14 @@ export function flattenShadowDom(doc: Document): Promise<void> {
 	return new Promise((resolve) => {
 		const script = doc.createElement('script');
 		script.src = browser.runtime.getURL('flatten-shadow-dom.js');
-		script.onload = () => {
+		const finish = () => {
+			clearTimeout(timeout);
 			script.remove();
 			resolve();
 		};
-		script.onerror = () => {
-			script.remove();
-			resolve(); // Continue even if injection fails
-		};
+		const timeout = timeoutMs === undefined ? undefined : setTimeout(finish, timeoutMs);
+		script.onload = finish;
+		script.onerror = finish;
 		(doc.head || doc.documentElement).appendChild(script);
 	});
 }

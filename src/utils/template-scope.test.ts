@@ -15,7 +15,7 @@ test('a loop alias does not pull an unused large page variable into the render b
 test('nested loop bindings, indexes and loop metadata do not include oversized globals', async () => {
 	const huge = 'x'.repeat(5_000_001);
 	const variables = {
-		'{{row}}': huge, '{{item}}': huge, '{{item_index}}': huge, '{{loop}}': huge,
+		'{{row}}': huge, '{{item}}': huge, '{{item.title}}': huge, '{{item_index}}': huge, '{{loop}}': huge,
 		'{{rows}}': [{ entries: [{ title: 'Synthetic' }] }],
 	};
 	await expect(compileTemplate(0,
@@ -36,4 +36,18 @@ test.each([
 	} finally {
 		log.mockRestore();
 	}
+});
+
+test('a local assignment also shadows an oversized page variable', async () => {
+	await expect(compileTemplate(0,
+		'{% set fullHtml = "Synthetic local" %}{{fullHtml}}',
+		{ '{{fullHtml}}': 'x'.repeat(5_000_001) }, 'https://example.test/watch',
+	)).resolves.toBe('Synthetic local');
+});
+
+test('exports globals outside a loop while using the local value inside it', async () => {
+	await expect(compileTemplate(0,
+		'{{fullHtml}}: {% for fullHtml in items %}{{fullHtml}}{% endfor %}',
+		{ '{{fullHtml}}': 'Page global', '{{items}}': ['Loop local'] }, 'https://example.test/watch',
+	)).resolves.toBe('Page global: Loop local');
 });

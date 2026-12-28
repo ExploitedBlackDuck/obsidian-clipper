@@ -187,29 +187,37 @@ async function restoreDeferredTemplates(
 	return output;
 }
 
-function collectIdentifierNames(node: unknown, names: Set<string>, locals: ReadonlySet<string>): void {
+function collectIdentifierNames(node: unknown, names: Set<string>, locals: Set<string>, bindings: Set<string>): void {
 	if (Array.isArray(node)) {
-		for (const child of node) collectIdentifierNames(child, names, locals);
+		const sequenceLocals = new Set(locals);
+		for (const child of node) collectIdentifierNames(child, names, sequenceLocals, bindings);
 		return;
 	}
 	if (!node || typeof node !== 'object') return;
 	const record = node as Record<string, unknown>;
 	if (record.type === 'for' && typeof record.iterator === 'string') {
 		// The iterable is evaluated before this loop introduces its bindings.
-		collectIdentifierNames(record.iterable, names, locals);
-		collectIdentifierNames(record.body, names, new Set([
-			...locals, record.iterator, `${record.iterator}_index`, 'loop',
-		]));
+		collectIdentifierNames(record.iterable, names, locals, bindings);
+		const loopBindings = [record.iterator, `${record.iterator}_index`, 'loop'];
+		for (const name of loopBindings) bindings.add(name);
+		collectIdentifierNames(record.body, names, new Set([...locals, ...loopBindings]), bindings);
+		return;
+	}
+	if (record.type === 'set' && typeof record.variable === 'string') {
+		// The expression can read the previous value; the binding applies afterward.
+		collectIdentifierNames(record.value, names, locals, bindings);
+		locals.add(record.variable);
+		bindings.add(record.variable);
 		return;
 	}
 	if (record.type === 'identifier' && typeof record.name === 'string') {
 		const name = record.name.trim();
-		if (!locals.has(name)) names.add(name);
-		if (Array.isArray(record.path) && typeof record.path[0] === 'string' && !locals.has(record.path[0])) {
-			names.add(record.path[0]);
-		}
+		const root = Array.isArray(record.path) && typeof record.path[0] === 'string' ? record.path[0] : name;
+		if (locals.has(root)) return;
+		names.add(name);
+		names.add(root);
 	}
-	for (const value of Object.values(record)) collectIdentifierNames(value, names, locals);
+	for (const value of Object.values(record)) collectIdentifierNames(value, names, locals, bindings);
 }
 
 /**
@@ -223,12 +231,21 @@ function pickReferencedVariables(template: string, variables: Record<string, any
 	if (parsed.errors.length > 0) return variables;
 
 	const names = new Set<string>();
-	collectIdentifierNames(parsed.ast, names, new Set());
+	const bindings = new Set<string>();
+	collectIdentifierNames(parsed.ast, names, new Set(), bindings);
 
-	const referenced: Record<string, any> = {};
+	const referenced: Record<string, any> = Object.create(null);
 	for (const key of Object.keys(variables)) {
 		const name = key.startsWith('{{') && key.endsWith('}}') ? key.slice(2, -2) : key;
-		if (names.has(name)) referenced[key] = variables[key];
+		if (!names.has(name)) continue;
+		if (bindings.has(name)) {
+			// Knap checks wrapped keys before plain ones, while its locals replace
+			// plain keys. Keep the global's precedence outside the local binding.
+			const wrapped = `{{${name}}}`;
+			referenced[name] = variables[wrapped] !== undefined ? variables[wrapped] : variables[key];
+		} else {
+			referenced[key] = variables[key];
+		}
 	}
 	return referenced;
 }

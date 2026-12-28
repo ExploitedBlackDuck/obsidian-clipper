@@ -54,3 +54,27 @@ test('a genuine limit error is visible, keeps the template picker available, and
 		log.mockRestore();
 	}
 });
+
+test('oversized interpreter context reaches the popup limit handler', async () => {
+	document.body.innerHTML = '<textarea id="prompt-context"></textarea>';
+	const source = ts.createSourceFile('interpreter.ts', readFileSync('src/utils/interpreter.ts', 'utf8'), ts.ScriptTarget.Latest, true);
+	const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'initializeInterpreter');
+	if (!declaration) throw new Error('Missing initializeInterpreter');
+	const code = ts.transpileModule(declaration.getText(source), {
+		compilerOptions: { target: ts.ScriptTarget.ES2020 },
+	}).outputText;
+	const initialize = new Function('compileTemplate', `
+		const generalSettings = { interpreterEnabled: true };
+		const eventListeners = new WeakMap();
+		const collectPromptVariables = () => ['Synthetic prompt'];
+		${code.replace(/^export /m, '')}
+		return initializeInterpreter;
+	`)(compileTemplate);
+	const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+	try {
+		await expect(initialize({ context: '{{fullHtml}}' }, { '{{fullHtml}}': 'x'.repeat(5_000_001) },
+			1, 'https://example.test/watch')).rejects.toBeInstanceOf(TemplateLimitError);
+	} finally {
+		log.mockRestore();
+	}
+});

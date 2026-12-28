@@ -3,7 +3,7 @@ import { Template, Property, PromptVariable } from '../types/types';
 import { incrementStat, addHistoryEntry, getClipHistory } from '../utils/storage-utils';
 import { generateFrontmatter, saveToObsidian } from '../utils/obsidian-note-creator';
 import { extractPageContent, initializePageContent } from '../utils/content-extractor';
-import { compileTemplate } from '../utils/template-compiler';
+import { compileTemplate, TemplateLimitError } from '../utils/template-compiler';
 import { initializeIcons, getPropertyTypeIcon } from '../icons/icons';
 import { findMatchingTemplate, initializeTriggers } from '../utils/triggers';
 import { getLocalStorage, setLocalStorage, loadSettings, generalSettings, Settings } from '../utils/storage-utils';
@@ -35,22 +35,16 @@ let templates: Template[] = [];
 let currentVariables: { [key: string]: string } = {};
 let currentTabId: number | undefined;
 let lastSelectedVault: string | null = null;
+let templateLimitReached = false;
+let fieldRefreshId = 0;
 
 const isSidePanel = window.location.pathname.includes('side-panel.html');
 const urlParams = new URLSearchParams(window.location.search);
 const isIframe = urlParams.get('context') === 'iframe';
 
-// Memoize compileTemplate with a short expiration and URL-sensitive key
-const memoizedCompileTemplate = memoizeWithExpiration(
-	async (tabId: number, template: string, variables: { [key: string]: string }, currentUrl: string) => {
-		return compileTemplate(tabId, template, variables, currentUrl);
-	},
-	{
-		expirationMs: 5000,
-		keyFn: (tabId: number, template: string, variables: { [key: string]: string }, currentUrl: string) =>
-			`${tabId}-${template}-${currentUrl}`
-	}
-);
+function compilePopupField(tabId: number, template: string, variables: { [key: string]: string }, currentUrl: string) {
+	return compileTemplate(tabId, template, variables, currentUrl, undefined, undefined, { throwOnLimit: true });
+}
 
 // Memoize generateFrontmatter with a longer expiration
 const memoizedGenerateFrontmatter = memoizeWithExpiration(
@@ -238,7 +232,6 @@ async function initializeExtension(tabId: number) {
 const debouncedHighlightRefresh = debounce(() => {
 	if (currentTabId !== undefined) {
 		memoizedExtractPageContent.clear();
-		memoizedCompileTemplate.clear();
 		refreshFields(currentTabId, { checkTemplateTriggers: false, rebuildSkeleton: false });
 	}
 }, 300);
@@ -614,7 +607,7 @@ async function initializeUI() {
 	}
 }
 
-function showError(messageKey: string): void {
+function showError(messageKey: string, keepTemplatePicker = false): void {
 	const errorMessage = document.querySelector('.error-message') as HTMLElement;
 	const clipper = document.querySelector('.clipper') as HTMLElement;
 
@@ -623,7 +616,7 @@ function showError(messageKey: string): void {
 		errorMessage.style.display = 'flex';
 		clipper.style.display = 'none';
 
-		document.body.classList.add('has-error');
+		document.body.classList.toggle('has-error', !keepTemplatePicker);
 	}
 }
 function clearError(): void {
@@ -663,6 +656,8 @@ async function waitForInterpreter(interpretBtn: HTMLButtonElement): Promise<void
 }
 
 async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebuildSkeleton = true }: { checkTemplateTriggers?: boolean; rebuildSkeleton?: boolean } = {}) {
+	const refreshId = ++fieldRefreshId;
+	const isCurrent = () => refreshId === fieldRefreshId && tabId === currentTabId;
 	if (templates.length === 0) {
 		console.warn('No templates available');
 		showError('noTemplates');
@@ -671,6 +666,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 
 	try {
 		const tab = await getTabInfo(tabId);
+		if (!isCurrent()) return;
 		if (!tab.url || isBlankPage(tab.url)) {
 			showError('pageCannotBeClipped');
 			return;
@@ -695,6 +691,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 			};
 
 			const matchedTemplate = await findMatchingTemplate(tab.url, getSchemaOrgData);
+			if (!isCurrent()) return;
 			if (matchedTemplate) {
 				console.log('Matched template:', matchedTemplate);
 				currentTemplate = matchedTemplate;
@@ -708,6 +705,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 		}
 
 		const extractedData = await extractionPromise;
+		if (!isCurrent()) return;
 		if (extractedData) {
 			const currentUrl = tab.url;
 
@@ -730,6 +728,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 				extractedData.language || '',
 				extractedData.metaTags
 			);
+			if (!isCurrent()) return;
 			if (initializedContent) {
 				currentVariables = initializedContent.currentVariables;
 				console.log('Updated currentVariables:', currentVariables);
@@ -737,8 +736,13 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 					tabId,
 					currentTemplate,
 					initializedContent.currentVariables,
-					extractedData.schemaOrgData
+					isCurrent
 				);
+				if (!isCurrent()) return;
+				if (templateLimitReached) {
+					templateLimitReached = false;
+					clearError();
+				}
 
 				// Update variables panel if it's open
 				updateVariablesPanel(currentTemplate, currentVariables);
@@ -749,7 +753,13 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 			throw new Error('Unable to extract page content.');
 		}
 	} catch (error) {
+		if (!isCurrent()) return;
 		console.error('Error refreshing fields:', error);
+		if (error instanceof TemplateLimitError) {
+			templateLimitReached = true;
+			showError('templateLimitExceeded', true);
+			return;
+		}
 		const errorMessage = error instanceof Error ? error.message : 'An unknown error occurred';
 		showError(errorMessage);
 	}
@@ -890,10 +900,11 @@ function buildTemplateFieldsSkeleton(template: Template | null) {
 	}
 }
 
-async function fillTemplateFieldValues(currentTabId: number, template: Template | null, variables: { [key: string]: string }, schemaOrgData?: any) {
+async function fillTemplateFieldValues(currentTabId: number, template: Template | null, variables: { [key: string]: string }, isCurrent: () => boolean) {
 	if (!template) return;
 
 	const currentUrl = currentTabId ? (await getTabInfo(currentTabId)).url || '' : '';
+	if (!isCurrent()) return;
 
 	currentVariables = variables;
 
@@ -902,15 +913,16 @@ async function fillTemplateFieldValues(currentTabId: number, template: Template 
 	// Compile all templates in parallel
 	const [compiledPropertyValues, formattedNoteName, formattedPath, formattedContent] = await Promise.all([
 		Promise.all(template.properties.map(property =>
-			memoizedCompileTemplate(currentTabId!, unescapeValue(property.value), variables, currentUrl)
+			compilePopupField(currentTabId!, unescapeValue(property.value), variables, currentUrl)
 		)),
-		memoizedCompileTemplate(currentTabId!, template.noteNameFormat, variables, currentUrl),
-		memoizedCompileTemplate(currentTabId!, template.path, variables, currentUrl),
+		compilePopupField(currentTabId!, template.noteNameFormat, variables, currentUrl),
+		compilePopupField(currentTabId!, template.path, variables, currentUrl),
 		template.noteContentFormat
-			? memoizedCompileTemplate(currentTabId!, template.noteContentFormat, variables, currentUrl)
+			? compilePopupField(currentTabId!, template.noteContentFormat, variables, currentUrl)
 			: Promise.resolve('')
 	]);
 
+	if (!isCurrent()) return;
 	// Fill property values into existing DOM elements
 	for (let i = 0; i < template.properties.length; i++) {
 		const property = template.properties[i];
@@ -1321,6 +1333,7 @@ function determineMainAction() {
 }
 
 async function handleClipObsidian(): Promise<void> {
+	if (templateLimitReached) throw new TemplateLimitError(getMessage('templateLimitExceeded'));
 	if (!currentTemplate) return;
 
 	const vaultDropdown = document.getElementById('vault-select') as HTMLSelectElement;

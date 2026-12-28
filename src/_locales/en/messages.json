@@ -315,6 +315,9 @@
 	"failedToInitializeContent": {
 		"message": "Unable to initialize page content."
 	},
+	"templateLimitExceeded": {
+		"message": "This template exceeded a rendering size or complexity limit. Choose a simpler template or remove large fields such as {{fullHtml}}."
+	},
 	"failedToProcessInterpreter": {
 		"message": "Interpreter processing failed. Please try again."
 	},

@@ -187,21 +187,29 @@ async function restoreDeferredTemplates(
 	return output;
 }
 
-function collectIdentifierNames(node: unknown, names: Set<string>): void {
+function collectIdentifierNames(node: unknown, names: Set<string>, locals: ReadonlySet<string>): void {
 	if (Array.isArray(node)) {
-		for (const child of node) collectIdentifierNames(child, names);
+		for (const child of node) collectIdentifierNames(child, names, locals);
 		return;
 	}
 	if (!node || typeof node !== 'object') return;
 	const record = node as Record<string, unknown>;
+	if (record.type === 'for' && typeof record.iterator === 'string') {
+		// The iterable is evaluated before this loop introduces its bindings.
+		collectIdentifierNames(record.iterable, names, locals);
+		collectIdentifierNames(record.body, names, new Set([
+			...locals, record.iterator, `${record.iterator}_index`, 'loop',
+		]));
+		return;
+	}
 	if (record.type === 'identifier' && typeof record.name === 'string') {
 		const name = record.name.trim();
-		names.add(name);
-		if (Array.isArray(record.path) && typeof record.path[0] === 'string') {
+		if (!locals.has(name)) names.add(name);
+		if (Array.isArray(record.path) && typeof record.path[0] === 'string' && !locals.has(record.path[0])) {
 			names.add(record.path[0]);
 		}
 	}
-	for (const value of Object.values(record)) collectIdentifierNames(value, names);
+	for (const value of Object.values(record)) collectIdentifierNames(value, names, locals);
 }
 
 /**
@@ -215,7 +223,7 @@ function pickReferencedVariables(template: string, variables: Record<string, any
 	if (parsed.errors.length > 0) return variables;
 
 	const names = new Set<string>();
-	collectIdentifierNames(parsed.ast, names);
+	collectIdentifierNames(parsed.ast, names, new Set());
 
 	const referenced: Record<string, any> = {};
 	for (const key of Object.keys(variables)) {
@@ -230,6 +238,8 @@ function pickReferencedVariables(template: string, variables: Record<string, any
  * Used to inject different selector implementations (browser vs CLI).
  */
 export type SelectorProcessor = (match: string, currentUrl: string) => Promise<string>;
+
+export class TemplateLimitError extends Error {}
 
 /**
  * Main function to compile a template with the given variables.
@@ -248,7 +258,8 @@ export async function compileTemplate(
 	variables: { [key: string]: any },
 	currentUrl: string,
 	customAsyncResolver?: AsyncResolver,
-	customSelectorProcessor?: SelectorProcessor
+	customSelectorProcessor?: SelectorProcessor,
+	options?: { throwOnLimit?: boolean },
 ): Promise<string> {
 	// Strip text fragment from URL
 	currentUrl = currentUrl.replace(/#:~:text=[^&]+(&|$)/, '');
@@ -289,6 +300,8 @@ export async function compileTemplate(
 	// Log any errors (but don't fail - return partial output)
 	if (result.errors.length > 0) {
 		console.error('Template compilation errors:', result.errors.map(e => `Line ${e.line}: ${e.message}`).join('; '));
+		const limit = result.errors.find(error => error.code === 'LIMIT_EXCEEDED');
+		if (limit && options?.throwOnLimit) throw new TemplateLimitError(limit.message);
 	}
 	if (result.warnings.length > 0) {
 		console.warn(

@@ -324,6 +324,9 @@
 	"failedToResetTemplate": {
 		"message": "Failed to reset default template. Please try again."
 	},
+	"failedToToggleReaderMode": {
+		"message": "Could not toggle Reader mode. Try again or reload the page."
+	},
 	"failedToSave": {
 		"message": "Failed to save file"
 	},

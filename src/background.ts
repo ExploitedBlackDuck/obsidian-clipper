@@ -293,7 +293,7 @@ async function exitReaderPageIfNeeded(tabId: number, readerUrl?: string): Promis
 		originalUrl = isReaderPageUrl(readerUrl);
 	}
 
-	if (originalUrl) {
+	if (originalUrl && isValidUrl(originalUrl)) {
 		await browser.tabs.update(tabId, { url: originalUrl });
 		readerModeState[tabId] = false;
 		debouncedUpdateContextMenu(tabId);
@@ -1068,15 +1068,26 @@ async function highlightElement(tabId: number, info: browser.Menus.OnClickData) 
 	debouncedUpdateContextMenu(tabId);
 }
 
-async function toggleReaderModeInTab(tabId: number): Promise<{ success: boolean; isActive?: boolean; error?: string }> {
+type ReaderToggleResult = { success: boolean; isActive?: boolean; error?: string };
+const readerToggles = new Map<number, Promise<ReaderToggleResult>>();
+
+function toggleReaderModeInTab(tabId: number): Promise<ReaderToggleResult> {
+	const pending = readerToggles.get(tabId);
+	if (pending) return pending;
+	const toggle = applyReaderToggle(tabId).finally(() => readerToggles.delete(tabId));
+	readerToggles.set(tabId, toggle);
+	return toggle;
+}
+
+async function applyReaderToggle(tabId: number): Promise<ReaderToggleResult> {
 	try {
 		await ensureContentScriptLoadedInBackground(tabId);
 		await injectReaderScript(tabId);
 		const response = await browser.tabs.sendMessage(tabId, { action: "toggleReaderMode" }) as
-			{ success: boolean; isActive?: boolean; error?: string } | undefined;
+			ReaderToggleResult | undefined;
 		if (!response) throw new Error('Reader script did not respond');
-		if (response.success) {
-			readerModeState[tabId] = response.isActive ?? false;
+		if (typeof response.isActive === 'boolean') {
+			readerModeState[tabId] = response.isActive;
 			debouncedUpdateContextMenu(tabId);
 		}
 		return response;

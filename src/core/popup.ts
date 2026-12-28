@@ -347,6 +347,7 @@ document.addEventListener('DOMContentLoaded', async function() {
 				console.error('Error toggling reader mode:', error);
 				// If there's an error, we'll fall through and open the normal popup.
 			}
+			showReaderError();
 		}
 
 		// Connect to the background script for communication
@@ -1190,20 +1191,36 @@ function updateHighlighterModeUI(isActive: boolean) {
 	}
 }
 
+let readerTogglePending = false;
+
+function showReaderError(): void {
+	const errorMessage = document.querySelector<HTMLElement>('.reader-error-message');
+	if (errorMessage) {
+		errorMessage.textContent = getMessage('failedToToggleReaderMode');
+		errorMessage.hidden = false;
+	}
+}
+
 async function toggleReaderMode(tabId: number) {
+	if (readerTogglePending) return;
+	readerTogglePending = true;
+	const readerButton = document.querySelector('#reader-mode');
+	const errorMessage = document.querySelector<HTMLElement>('.reader-error-message');
+	readerButton?.setAttribute('aria-disabled', 'true');
+	if (errorMessage) errorMessage.hidden = true;
 	try {
 		// When embedded in a reader.html page, pass the reader URL
 		// so the background can navigate away even without tab URL access
 		const response = await browser.runtime.sendMessage({
 			action: "toggleReaderMode",
 			tabId: tabId,
-			readerUrl: urlParams.get('readerUrl') || undefined
+			readerUrl: urlParams.get('readerPageUrl') || undefined
 		}) as ReaderModeResponse;
 
+		if (typeof response?.isActive === 'boolean') setReaderButtonState(response.isActive);
 		if (!response?.success) {
 			throw new Error(response?.error || 'Reader activation failed');
 		}
-		setReaderButtonState(response.isActive ?? false);
 
 		// Close the popup if not in side panel or iframe
 		if (!isSidePanel && !isIframe) {
@@ -1211,7 +1228,10 @@ async function toggleReaderMode(tabId: number) {
 		}
 	} catch (error) {
 		console.error('Error toggling reader mode:', error);
-		showError('failedToToggleReaderMode');
+		showReaderError();
+	} finally {
+		readerTogglePending = false;
+		readerButton?.removeAttribute('aria-disabled');
 	}
 }
 

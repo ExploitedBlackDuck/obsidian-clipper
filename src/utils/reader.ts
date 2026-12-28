@@ -875,7 +875,13 @@ export class Reader {
 		}
 
 		const defuddle = new Defuddle(doc, { url: doc.URL });
-		const defuddled = await defuddle.parseAsync();
+		let timeout: ReturnType<typeof setTimeout> | undefined;
+		const parseTimeout = new Promise<never>((_, reject) => {
+			timeout = setTimeout(() => reject(new Error('Reader extraction timed out')), 8000);
+		});
+		const defuddled = await Promise.race([defuddle.parseAsync(), parseTimeout])
+			.catch(() => defuddle.parse())
+			.finally(() => clearTimeout(timeout));
 
 		return {
 			content: defuddled.content,
@@ -1986,6 +1992,8 @@ export class Reader {
 
 	static async apply(doc: Document) {
 		let resolveViewTransition: (() => void) | undefined;
+		let article: HTMLElement | undefined;
+		let restoreVideo: (() => void) | undefined;
 		try {
 			await initializeI18n();
 
@@ -2017,13 +2025,11 @@ export class Reader {
 					// the native video element instead.
 					if (!['chrome', 'brave', 'edge'].includes(browserType)) {
 						youtubeVideoElement = videoElement;
-						videoElement.remove();
 					}
 				}
 			}
 
 			let spinner: HTMLElement;
-			let article: HTMLElement;
 			let main: HTMLElement;
 			let footer: HTMLElement;
 
@@ -2034,8 +2040,11 @@ export class Reader {
 			// so content extraction runs during the crossfade animation
 			const docClone = doc.cloneNode(true) as Document;
 			docClone.getElementById('obsidian-clipper-container')?.remove();
+			if (youtubeVideoElement) docClone.querySelector('video')?.remove();
 			Object.defineProperty(docClone, 'URL', { value: doc.URL, configurable: true });
 			const contentPromise = this.extractContent(docClone);
+			// Extraction can reject while the transition is still starting.
+			void contentPromise.catch(() => {});
 
 			// Use view transition for smooth crossfade into reader mode
 			// Skip on the reader page where we're already in reader context
@@ -2047,7 +2056,7 @@ export class Reader {
 							return new Promise<void>(r => { resolveViewTransition = r; });
 						});
 						vt.ready.catch(() => {});
-						vt.finished.catch(() => {});
+						vt.finished.then(resolve, resolve);
 					} catch {
 						resolve();
 					}
@@ -2056,6 +2065,13 @@ export class Reader {
 
 			// Remove page scripts and their effects
 			// YouTube's player keeps downloading the preserved video on page timers.
+			if (youtubeVideoElement) {
+				const video = youtubeVideoElement;
+				const parent = video.parentNode;
+				const sibling = video.nextSibling;
+				restoreVideo = () => parent?.insertBefore(video, sibling?.parentNode === parent ? sibling : null);
+				video.remove();
+			}
 			this.cleanupScripts(doc, { keepTimers: !!youtubeVideoElement });
 
 			// Clear body attributes
@@ -2260,9 +2276,7 @@ export class Reader {
 			spinner.remove();
 
 			if (!content) {
-				console.log('Reader', 'Failed to extract content');
-				article.textContent = getMessage('readerError');
-				return;
+				throw new Error(getMessage('readerError'));
 			}
 
 			this.populateArticle(doc, main, article, { content, title, author, published, domain, wordCount, parseTime });
@@ -2363,14 +2377,22 @@ export class Reader {
 			await this.initializeContentFeatures(doc, title);
 
 		} catch (e) {
-			if (!this.isActive) this.hasApplied = false;
-			if (resolveViewTransition) resolveViewTransition();
+			if (article?.isConnected) {
+				this.isActive = true;
+				doc.documentElement.classList.add('obsidian-reader-active');
+				article.textContent = getMessage('readerError');
+			} else {
+				this.hasApplied = false;
+				doc.documentElement.classList.remove('obsidian-reader-active');
+				restoreVideo?.();
+			}
+			resolveViewTransition?.();
 			throw e;
 		}
 	}
 
 	static async restore(doc: Document) {
-		if (this.hasApplied) {
+		if (this.hasApplied || doc.documentElement.classList.contains('obsidian-reader-active')) {
 			this.hasApplied = false;
 			this.isActive = false;
 
@@ -2763,7 +2785,8 @@ export class Reader {
 		iframe.allow = 'clipboard-write; web-share';
 		// Pass the article URL so the side panel can identify the page
 		// (tabs.get() can't see extension page URLs without the tabs permission)
-		iframe.src = browser.runtime.getURL('side-panel.html?context=iframe&readerUrl=' + encodeURIComponent(doc.URL));
+		const params = new URLSearchParams({ context: 'iframe', readerUrl: doc.URL, readerPageUrl: doc.location?.href ?? '' });
+		iframe.src = browser.runtime.getURL('side-panel.html?' + params.toString());
 		container.appendChild(iframe);
 
 		const resizeCallbacks = {

@@ -589,9 +589,9 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 					return;
 				}
 				sendResponse(await toggleReaderModeInTab(tabId));
-			})().catch(() => {
-				// Page may have reloaded before responding (reader restore)
-				sendResponse({ success: true, isActive: false });
+			})().catch((error: unknown) => {
+				console.error('Error toggling reader mode:', error);
+				sendResponse({ success: false });
 			});
 			return true;
 		}
@@ -1068,43 +1068,43 @@ async function highlightElement(tabId: number, info: browser.Menus.OnClickData) 
 	debouncedUpdateContextMenu(tabId);
 }
 
-async function toggleReaderModeInTab(tabId: number): Promise<{ success?: boolean; isActive?: boolean }> {
-	await ensureContentScriptLoadedInBackground(tabId);
-	await injectReaderScript(tabId);
-	const response = await browser.tabs.sendMessage(tabId, { action: "toggleReaderMode" }) as { success?: boolean; isActive?: boolean };
-	if (response?.success) {
-		readerModeState[tabId] = response.isActive ?? false;
-		debouncedUpdateContextMenu(tabId);
+async function toggleReaderModeInTab(tabId: number): Promise<{ success: boolean; isActive?: boolean; error?: string }> {
+	try {
+		await ensureContentScriptLoadedInBackground(tabId);
+		await injectReaderScript(tabId);
+		const response = await browser.tabs.sendMessage(tabId, { action: "toggleReaderMode" }) as
+			{ success: boolean; isActive?: boolean; error?: string } | undefined;
+		if (!response) throw new Error('Reader script did not respond');
+		if (response.success) {
+			readerModeState[tabId] = response.isActive ?? false;
+			debouncedUpdateContextMenu(tabId);
+		}
+		return response;
+	} catch (error: unknown) {
+		console.error('Error toggling reader mode:', error);
+		return { success: false, error: error instanceof Error ? error.message : String(error) };
 	}
-	return response;
 }
 
 async function injectReaderScript(tabId: number) {
-	try {
-		await browser.scripting.insertCSS({
-			target: { tabId },
-			files: ['reader.css']
-		});
-		await browser.scripting.insertCSS({
-			target: { tabId },
-			files: ['highlighter.css']
-		}).catch(() => {});
+	await browser.scripting.insertCSS({
+		target: { tabId },
+		files: ['reader.css']
+	});
+	await browser.scripting.insertCSS({
+		target: { tabId },
+		files: ['highlighter.css']
+	}).catch(() => {});
 
-		// Inject scripts in sequence for all browsers
-		await browser.scripting.executeScript({
-			target: { tabId },
-			files: ['browser-polyfill.min.js']
-		});
-		await browser.scripting.executeScript({
-			target: { tabId },
-			files: ['reader-script.js']
-		});
-
-		return true;
-	} catch (error) {
-		console.error('Error injecting reader script:', error);
-		return false;
-	}
+	// Inject scripts in sequence for all browsers.
+	await browser.scripting.executeScript({
+		target: { tabId },
+		files: ['browser-polyfill.min.js']
+	});
+	await browser.scripting.executeScript({
+		target: { tabId },
+		files: ['reader-script.js']
+	});
 }
 
 // When set to 'reader' or 'embedded', clear the popup so action.onClicked fires

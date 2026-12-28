@@ -1,18 +1,14 @@
 import { Reader } from './utils/reader';
 import browser from './utils/browser-polyfill';
 
-// Initialize reader mode
-(function() {
-	// Check if the script has already been initialized
-	if (window.hasOwnProperty('obsidianReaderInitialized')) {
-		return;  // Exit if already initialized
-	}
+type ReaderListener = (request: any, sender: browser.Runtime.MessageSender, sendResponse: (response?: any) => void) => true | undefined;
 
-	// Mark as initialized
-	(window as any).obsidianReaderInitialized = true;
+const readerWindow = window as Window & { obsidianReaderListener?: ReaderListener };
+const messages = browser.runtime.onMessage;
 
-	// Listen for messages from the content script
-	browser.runtime.onMessage.addListener((request: any, sender: browser.Runtime.MessageSender, sendResponse: (response?: any) => void) => {
+// The isolated window can outlive its message listener on Safari.
+if (!readerWindow.obsidianReaderListener || !messages.hasListener(readerWindow.obsidianReaderListener)) {
+	const listener: ReaderListener = (request, _sender, sendResponse) => {
 		if (request.action === "toggleReaderMode") {
 			// When deactivating, respond before restore triggers a page reload
 			if (document.documentElement.classList.contains('obsidian-reader-active')) {
@@ -33,5 +29,7 @@ import browser from './utils/browser-polyfill';
 			})();
 			return true;
 		}
-	});
-})(); 
+	};
+	messages.addListener(listener);
+	readerWindow.obsidianReaderListener = listener;
+}

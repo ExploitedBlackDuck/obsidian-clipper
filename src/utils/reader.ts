@@ -2363,8 +2363,9 @@ export class Reader {
 			await this.initializeContentFeatures(doc, title);
 
 		} catch (e) {
-			console.error('Reader', 'Error during apply:', e);
+			if (!this.isActive) this.hasApplied = false;
 			if (resolveViewTransition) resolveViewTransition();
+			throw e;
 		}
 	}
 

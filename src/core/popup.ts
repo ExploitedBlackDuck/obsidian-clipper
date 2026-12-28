@@ -26,6 +26,7 @@ import { formatPropertyValue } from '../utils/shared';
 
 interface ReaderModeResponse {
 	success: boolean;
+	error?: string;
 	isActive: boolean;
 }
 
@@ -1199,9 +1200,10 @@ async function toggleReaderMode(tabId: number) {
 			readerUrl: urlParams.get('readerUrl') || undefined
 		}) as ReaderModeResponse;
 
-		if (response && response.success) {
-			setReaderButtonState(response.isActive ?? false);
+		if (!response?.success) {
+			throw new Error(response?.error || 'Reader activation failed');
 		}
+		setReaderButtonState(response.isActive ?? false);
 
 		// Close the popup if not in side panel or iframe
 		if (!isSidePanel && !isIframe) {

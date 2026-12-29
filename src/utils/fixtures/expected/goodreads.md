@@ -12,7 +12,7 @@ pages: 212
 year: 1973
 scoreGr: 3.98
 cover: "https://example.com/cover.jpg"
-created: 2025-01-15
+created: {{createdDate}}
 tags:
   - "books"
   - "to-read"

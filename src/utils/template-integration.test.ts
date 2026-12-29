@@ -3,7 +3,7 @@
 // parse the HTML it converts — same as the extension and CLI provide at runtime.
 // Without it, {{content}} fixtures (minimal, edge-cases) get turndown's error
 // fallback instead of real markdown. jsdom supplies those globals for this file.
-import { describe, test, expect, vi, beforeAll, afterAll } from 'vitest';
+import { describe, test, expect, vi, afterEach } from 'vitest';
 import { readdirSync, readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { join, basename, extname } from 'path';
 import { parseHTML } from 'linkedom';
@@ -19,8 +19,37 @@ import { createAsyncResolver, createSelectorProcessor } from '../api';
 
 const FROZEN_DATE = new Date('2025-01-15T12:00:00Z');
 
-beforeAll(() => { vi.useFakeTimers({ now: FROZEN_DATE }); });
-afterAll(() => { vi.useRealTimers(); });
+// Use native local time independently of the production Day.js formatter.
+function localDate(date: Date): string {
+	return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(pad).join('-');
+}
+
+function pad(value: number): string {
+	return String(value).padStart(2, '0');
+}
+
+function localTimestamp(date: Date): string {
+	const offset = -date.getTimezoneOffset();
+	const minutes = Math.abs(offset);
+	const zone = (offset < 0 ? '-' : '+') + pad(Math.floor(minutes / 60)) + ':' + pad(minutes % 60);
+	const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad).join(':');
+	return localDate(date) + 'T' + time + zone;
+}
+
+// Keep these fields portable when creating missing baselines with UPDATE_FIXTURES.
+function fixtureDates(name: string, now: Date): [string, string][] {
+	if (name === 'goodreads') {
+		return [['created: {{createdDate}}', 'created: ' + localDate(now)]];
+	}
+	if (name === 'youtube') {
+		const upload = new Date('2024-06-15T12:00:00Z'); // uploadDate in youtube.html
+		return [
+			['published: {{uploadDate}}', 'published: ' + localDate(upload)],
+			['created: "{{createdTimestamp}}"', `created: "${localTimestamp(now)}"`],
+		];
+	}
+	return [];
+}
 
 // ---------------------------------------------------------------------------
 // Fixture types
@@ -126,12 +155,21 @@ function saveExpected(name: string, content: string): void {
 
 describe('Template fixtures', () => {
 	const fixtures = getFixtures();
+	const cases = fixtures.map(fixture => ({ ...fixture, label: fixture.name, now: FROZEN_DATE }));
+	// Check seasonal offsets and previous-day rollover west of UTC.
+	const youtube = fixtures.find(fixture => fixture.name === 'youtube');
+	if (youtube) {
+		cases.push({ ...youtube, label: 'youtube (July)', now: new Date('2025-07-15T00:34:56Z') });
+	}
+
+	afterEach(() => { vi.useRealTimers(); });
 
 	test('should have fixtures to test', () => {
 		expect(fixtures.length).toBeGreaterThan(0);
 	});
 
-	test.each(fixtures)('$name', async ({ name, jsonPath, htmlPath }) => {
+	test.each(cases)('$label', async ({ name, jsonPath, htmlPath, now }) => {
+		vi.useFakeTimers({ now });
 		const template: FixtureTemplate = JSON.parse(readFileSync(jsonPath, 'utf-8'));
 		const html = readFileSync(htmlPath, 'utf-8');
 
@@ -142,10 +180,17 @@ describe('Template fixtures', () => {
 
 		const result = await runFixture(html, url, template);
 		const expected = loadExpected(name);
+		const dates = fixtureDates(name, now);
 
 		if (!expected) {
 			if (process.env.UPDATE_FIXTURES) {
-				saveExpected(name, result);
+				let baseline = result;
+				for (const [token, value] of dates) {
+					expect(baseline).toContain(value);
+					baseline = baseline.replace(value, token);
+				}
+				if (dates.length && !baseline.endsWith('\n')) baseline += '\n';
+				saveExpected(name, baseline);
 				console.log(`Created baseline for ${name}`);
 				return;
 			}
@@ -155,7 +200,8 @@ describe('Template fixtures', () => {
 			);
 		}
 
-		expect(result.trim()).toEqual(expected.trim());
+		const resolved = dates.reduce((text, [token, value]) => text.replace(token, value), expected);
+		expect(result.trim()).toEqual(resolved.trim());
 	});
 });
 

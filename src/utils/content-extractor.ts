@@ -5,7 +5,8 @@ import { buildVariables, addSchemaOrgDataToVariables } from './shared';
 import browser from './browser-polyfill';
 import { debugLog } from './debug';
 import dayjs from 'dayjs';
-import { AnyHighlightData, TextHighlightData, HighlightData, collapseGroupsForExport } from './highlighter';
+import { AnyHighlightData, TextHighlightData, HighlightData, collapseGroupsForExport, groupHighlights } from './highlighter';
+import { findMarkdownHighlightAnchor } from './markdown-highlight-anchor';
 import { generalSettings } from './storage-utils';
 import {
 	getElementByXPath,
@@ -41,6 +42,30 @@ function stripHtml(html: string): string {
 
 function normalizeText(html: string): string {
 	return stripHtml(html).replace(/\s+/g, ' ').trim();
+}
+
+function legacyTextHighlight(content: string): TextHighlightData {
+	return {
+		type: 'text',
+		id: Date.now().toString(),
+		xpath: '',
+		content: `<div>${content}</div>`,
+		startOffset: 0,
+		endOffset: content.length,
+	};
+}
+
+function isHighlightRecord(value: unknown): value is AnyHighlightData {
+	if (!value || typeof value !== 'object') return false;
+	const record = value as Partial<TextHighlightData | ElementHighlightData>;
+	if (typeof record.id !== 'string' || !/^\d+$/.test(record.id) ||
+		!dayjs(Number(record.id)).isValid() ||
+		typeof record.xpath !== 'string' || typeof record.content !== 'string') return false;
+	if (record.groupId !== undefined && typeof record.groupId !== 'string') return false;
+	if (record.notes !== undefined && (!Array.isArray(record.notes) || !record.notes.every(note => typeof note === 'string'))) return false;
+	if (record.type === 'element') return true;
+	return record.type === 'text' && Number.isFinite(record.startOffset) && Number.isFinite(record.endOffset) &&
+		(record.textQuote === undefined || (typeof record.textQuote?.prefix === 'string' && typeof record.textQuote?.suffix === 'string'));
 }
 
 interface ContentResponse {
@@ -79,18 +104,9 @@ async function sendExtractRequest(tabId: number): Promise<ContentResponse> {
 	if (response && response.content) {
 		// Ensure highlights are of the correct type
 		if (response.highlights && Array.isArray(response.highlights)) {
-			response.highlights = response.highlights.map((highlight: string | AnyHighlightData) => {
-				if (typeof highlight === 'string') {
-					return {
-						type: 'text',
-						id: Date.now().toString(),
-						xpath: '',
-						content: `<div>` + highlight + `</div>`,
-						startOffset: 0,
-						endOffset: highlight.length
-					};
-				}
-				return highlight as AnyHighlightData;
+			response.highlights = response.highlights.flatMap((highlight: unknown) => {
+				if (typeof highlight === 'string') return [legacyTextHighlight(highlight)];
+				return isHighlightRecord(highlight) ? [highlight] : [];
 			});
 		} else {
 			response.highlights = [];
@@ -152,14 +168,66 @@ export async function initializePageContent(
 			selectedMarkdown = createMarkdownContent(selectedHtml, currentUrl);
 		}
 
+		const replacedContent = generalSettings.highlighterEnabled && generalSettings.highlightBehavior === 'replace-content';
+		const hasQuotes = highlights.some(h => h.type === 'text' && h.textQuote);
+		const anchorSource = !selectedHtml && !replacedContent && hasQuotes
+			? new DOMParser().parseFromString(content, 'text/html').body
+			: undefined;
+		const originalSource = anchorSource && fullHtml && fullHtml !== content
+			? new DOMParser().parseFromString(fullHtml, 'text/html').body
+			: undefined;
+
 		// Process highlights after getting the base content
 		if (generalSettings.highlighterEnabled && generalSettings.highlightBehavior !== 'no-highlights' && highlights && highlights.length > 0) {
-			content = processHighlights(content, highlights);
+			// Keep the existing excerpt-based rendering on extracted HTML, where
+			// the original page XPath may point at a different element.
+			const excerpts = highlights.map(highlight =>
+				highlight.xpath && !(highlight.type === 'text' && highlight.textQuote)
+					? legacyTextHighlight(highlight.content)
+					: highlight
+			);
+			content = processHighlights(content, excerpts);
 		}
 
 		const markdownBody = createMarkdownContent(content, currentUrl);
 
 		const highlightsData = collapseGroupsForExport(highlights, c => createMarkdownContent(c, currentUrl));
+		if (anchorSource) {
+			const inline = generalSettings.highlighterEnabled && generalSettings.highlightBehavior === 'highlight-inline';
+			groupHighlights(highlights).forEach((group, index) => {
+				const quotes = group.map(highlight => {
+					if (highlight.type !== 'text' || !highlight.textQuote ||
+						!findQuoteHighlight(highlight, anchorSource) ||
+						(originalSource && !findQuoteHighlight(highlight, originalSource))) return undefined;
+					return highlight.textQuote;
+				});
+				if (quotes.some(quote => !quote)) return;
+
+				const entry = highlightsData[index];
+				const parts = group.map(h => {
+					const fragment = new DOMParser().parseFromString(h.content, 'text/html').body;
+					for (const link of Array.from(fragment.querySelectorAll('a[href]'))) {
+						try {
+							link.setAttribute('href', new URL(link.getAttribute('href')!, currentUrl).href);
+						} catch {
+							// Keep the original target when it cannot be resolved.
+						}
+					}
+					return {
+						markdown: createMarkdownContent(fragment.innerHTML, currentUrl),
+						listItem: fragment.firstElementChild?.localName === 'li',
+					};
+				});
+				const list = parts.every(part => part.listItem);
+				const separator = inline ? (list ? '==\n==' : '==\n\n==') : (list ? '\n' : '\n\n');
+				const exact = parts.map(part => part.markdown).join(separator);
+				const prefix = quotes[0]!.prefix;
+				const suffix = quotes[quotes.length - 1]!.suffix;
+				const anchor = findMarkdownHighlightAnchor(markdownBody, exact, prefix, suffix, list)
+					?? (exact !== entry.text ? findMarkdownHighlightAnchor(markdownBody, entry.text, prefix, suffix, list) : undefined);
+				if (anchor) entry.anchor = anchor;
+			});
+		}
 
 		const noteName = sanitizeFileName(title);
 
@@ -274,7 +342,10 @@ function filterAndSortHighlights(highlights: AnyHighlightData[]): (TextHighlight
 
 function processHighlight(highlight: TextHighlightData | ElementHighlightData, tempDiv: HTMLDivElement) {
 	try {
-		if (highlight.xpath) {
+		if (highlight.type === 'text' && highlight.textQuote) {
+			const match = findQuoteHighlight(highlight, tempDiv);
+			if (match) markTextRange(match.element, match.index, match.length);
+		} else if (highlight.xpath) {
 			processXPathHighlight(highlight, tempDiv);
 		} else {
 			processContentBasedHighlight(highlight, tempDiv);
@@ -282,6 +353,28 @@ function processHighlight(highlight: TextHighlightData | ElementHighlightData, t
 	} catch (error) {
 		debugLog('Highlights', 'Error processing highlight:', error);
 	}
+}
+
+function findQuoteHighlight(highlight: TextHighlightData, root: HTMLElement) {
+	const source = new DOMParser().parseFromString(highlight.content, 'text/html').body.firstElementChild;
+	const exact = source?.textContent;
+	const quote = highlight.textQuote;
+	if (!source || !exact || !quote) return;
+
+	let match: { element: HTMLElement; index: number; length: number } | undefined;
+	for (const element of Array.from(root.getElementsByTagName(source.localName))) {
+		if (!(element instanceof HTMLElement)) continue;
+		const text = element.textContent ?? '';
+		for (let index = text.indexOf(exact); index !== -1; index = text.indexOf(exact, index + 1)) {
+			const end = index + exact.length;
+			const prefixMatches = quote.prefix ? text.slice(0, index).endsWith(quote.prefix) : index === 0;
+			const suffixMatches = quote.suffix ? text.startsWith(quote.suffix, end) : end === text.length;
+			if (!prefixMatches || !suffixMatches) continue;
+			if (match) return;
+			match = { element, index, length: exact.length };
+		}
+	}
+	return match;
 }
 
 function processXPathHighlight(highlight: TextHighlightData | ElementHighlightData, tempDiv: HTMLDivElement) {
@@ -423,19 +516,7 @@ function processInlineContent(content: string, root: HTMLElement, spanInline = f
 	if (spanInline) {
 		const index = (root.textContent || '').indexOf(searchText);
 		if (index === -1) return;
-		const start = findTextNodeAtOffset(root, index);
-		const end = findTextNodeAtOffset(root, index + searchText.length);
-		if (!start || !end) return;
-
-		const range = document.createRange();
-		range.setStart(start.node, start.index);
-		range.setEnd(end.node, end.index);
-		if (range.collapsed) return;
-
-		const mark = document.createElement('mark');
-		mark.appendChild(range.extractContents());
-		range.insertNode(mark);
-		debugLog('Highlights', 'Created mark element:', mark.outerHTML);
+		markTextRange(root, index, searchText.length);
 		return;
 	}
 
@@ -456,4 +537,19 @@ function processInlineContent(content: string, root: HTMLElement, spanInline = f
 		debugLog('Highlights', 'Created mark element:', mark.outerHTML);
 		return;
 	}
+}
+
+function markTextRange(root: HTMLElement, index: number, length: number) {
+	const start = findTextNodeAtOffset(root, index);
+	const end = findTextNodeAtOffset(root, index + length);
+	if (!start || !end) return;
+
+	const range = document.createRange();
+	range.setStart(start.node, start.index);
+	range.setEnd(end.node, end.index);
+	if (range.collapsed) return;
+
+	const mark = document.createElement('mark');
+	mark.appendChild(range.extractContents());
+	range.insertNode(mark);
 }

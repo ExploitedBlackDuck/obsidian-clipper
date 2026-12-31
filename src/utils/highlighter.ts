@@ -89,6 +89,7 @@ export interface HighlighterAPI {
 	invalidateHighlightCache: typeof invalidateHighlightCache;
 	repositionHighlights: typeof repositionHighlights;
 	getHighlights: typeof getHighlights;
+	getHighlightRecords?: typeof getHighlightRecords;
 	setPageUrl: typeof setPageUrl;
 	setPageTitle: typeof setPageTitle;
 	updatePageDomainSettings: typeof updatePageDomainSettings;
@@ -1089,6 +1090,10 @@ function commitHighlightChanges() {
 	updateHighlighterMenu();
 }
 
+export function getHighlightRecords(): AnyHighlightData[] {
+	return [...highlights];
+}
+
 export function getHighlights(): string[] {
 	return highlights.map(h => h.content);
 }
@@ -1116,10 +1121,16 @@ export function groupHighlights(highlights: AnyHighlightData[]): AnyHighlightDat
 	return groups;
 }
 
+export interface MarkdownHighlightAnchor extends TextQuoteAnchor {
+	exact: string;
+}
+
 export interface ExportedHighlight {
 	text: string;
 	timestamp: string;
 	notes?: string[];
+	// A quote in the generated {{content}} before templates or edits.
+	anchor?: MarkdownHighlightAnchor;
 }
 
 // Export shape used by every highlight-export surface (highlights.html,

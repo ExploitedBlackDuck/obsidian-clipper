@@ -35,7 +35,7 @@ export async function sendToLLM(promptContext: string, content: string, promptVa
 
 	try {
 		const systemContent = 
-			`You are a helpful assistant. Please respond with one JSON object named \`prompts_responses\` — no explanatory text before or after. Use the keys provided, e.g. \`prompt_1\`, \`prompt_2\`, and fill in the values. Values should be Markdown strings unless otherwise specified. Make your responses concise. For example, your response should look like: {"prompts_responses":{"prompt_1":"tag1, tag2, tag3","prompt_2":"- bullet1\n- bullet 2\n- bullet3"}}`;
+			`You are a helpful assistant. Please respond with one JSON object named \`prompts_responses\` — no explanatory text before or after. Use the keys provided, e.g. \`prompt_1\`, \`prompt_2\`, and fill in the values. Values should be Markdown strings unless otherwise specified. Make your responses concise. For example, your response should look like: {"prompts_responses":{"prompt_1":"tag1, tag2, tag3","prompt_2":"- bullet1\\n- bullet 2\\n- bullet3"}}`;
 		
 		const promptContent = {	
 			prompts: promptVariables.reduce((acc, { key, prompt }) => {
@@ -234,7 +234,6 @@ export async function sendToLLM(promptContext: string, content: string, promptVa
 
 		debugLog('Interpreter', `Parsed ${provider.name} response:`, data);
 
-		lastRequestTime = now;
 
 		// Surface truncated responses instead of silently saving incomplete output
 		const finishReason = data.stop_reason // Anthropic
@@ -245,183 +244,135 @@ export async function sendToLLM(promptContext: string, content: string, promptVa
 			throw new Error(`${provider.name} response was cut off because it reached the output token limit. Try shorter prompts or a smaller prompt context.`);
 		}
 
-		let llmResponseContent: string;
-		if (provider.name.toLowerCase().includes('anthropic')) {
-			// Find the text block — newer models may return a thinking block first
-			const textContent = data.content?.find((block: any) => block.type === 'text')?.text;
-			if (textContent) {
-				try {
-					// Try to parse the inner content first
-					const parsed = JSON.parse(textContent);
-					llmResponseContent = JSON.stringify(parsed);
-				} catch {
-					// If parsing fails, use the raw text
-					llmResponseContent = textContent;
-				}
-			} else {
-				llmResponseContent = JSON.stringify(data);
-			}
-		} else if (provider.baseUrl.includes('generativelanguage.googleapis.com')) {
-			// Native Gemini responses carry text in candidate content parts
-			const parts = data.candidates?.[0]?.content?.parts;
-			const textContent = Array.isArray(parts) ? parts.map((part: any) => part.text || '').join('') : undefined;
-			if (textContent) {
-				try {
-					const parsed = JSON.parse(textContent);
-					llmResponseContent = JSON.stringify(parsed);
-				} catch {
-					llmResponseContent = textContent;
-				}
-			} else {
-				llmResponseContent = JSON.stringify(data);
-			}
-		} else if (provider.name.toLowerCase().includes('ollama')) {
-			const messageContent = data.message?.content;
-			if (messageContent) {
-				try {
-					const parsed = JSON.parse(messageContent);
-					llmResponseContent = JSON.stringify(parsed);
-				} catch {
-					llmResponseContent = messageContent;
-				}
-			} else {
-				llmResponseContent = JSON.stringify(data);
-			}
-		} else {
-			llmResponseContent = data.choices?.[0]?.message?.content || JSON.stringify(data);
-		}
+		const geminiParts = data.candidates?.[0]?.content?.parts;
+		const geminiText = Array.isArray(geminiParts)
+			? geminiParts.filter(part => part.thought !== true).map(part => part.text || '').join('')
+			: undefined;
+		const anthropicText = Array.isArray(data.content)
+			? data.content.filter(block => block.type === 'text').map(block => block.text || '').join('')
+			: undefined;
+		const llmResponseContent =
+			data.choices?.[0]?.message?.content || geminiText || anthropicText || data.message?.content || data;
 		debugLog('Interpreter', 'Processed LLM response:', llmResponseContent);
 
-		return parseLLMResponse(llmResponseContent, promptVariables);
+		const result = parseLLMResponse(llmResponseContent, promptVariables);
+		lastRequestTime = now;
+		return result;
 	} catch (error) {
 		console.error(`Error sending to ${provider.name} LLM:`, error);
 		throw error;
 	}
 }
 
-interface LLMResponse {
-	prompts_responses: { [key: string]: string };
+function parseJsonResponse(text: string): unknown {
+	try {
+		return JSON.parse(text);
+	} catch (error) {
+		// Some providers put literal line breaks inside JSON strings. Escape
+		// raw controls only inside a complete string, preserving existing escapes.
+		const repaired = text.replace(/"(?:\\(?:\r\n|\r(?!\n)|[^\r])|[^"\\])*"|,(?=[ \t\r\n]*[}\]])/g, token => {
+			if (token === ',') return '';
+			return token.replace(/\\(?:\r\n|\r(?!\n)|[^\r])|[\u0000-\u001f]/g, sequence => {
+				if (/^\\[\r\n]/.test(sequence)) return JSON.stringify(sequence.replace(/\r\n?/g, '\n')).slice(1, -1);
+				return sequence.length === 1 ? JSON.stringify(sequence).slice(1, -1) : sequence;
+			});
+		});
+		if (repaired === text) throw error;
+		return JSON.parse(repaired);
+	}
 }
 
-function parseLLMResponse(responseContent: string, promptVariables: PromptVariable[]): { promptResponses: any[] } {
-	try {
-		let parsedResponse: LLMResponse;
-		
-		// If responseContent is already an object, convert to string
-		if (typeof responseContent === 'object') {
-			responseContent = JSON.stringify(responseContent);
+function* extractJsonObjects(text: string): Generator<string> {
+	let start = 0;
+	let depth = 0;
+	let inString = false;
+	for (let index = 0; index < text.length; index++) {
+		const character = text[index];
+		if (inString) {
+			if (character === '\\') index++;
+			else if (character === '"') inString = false;
+		} else if (character === '{') {
+			if (depth === 0) start = index;
+			depth++;
+		} else if (depth > 0 && character === '}') {
+			depth--;
+			if (depth === 0) yield text.slice(start, index + 1);
+		} else if (depth > 0 && character === '"') {
+			inString = true;
 		}
+	}
+}
 
-		// Helper function to sanitize JSON string
-		const sanitizeJsonString = (str: string) => {
-			// First, normalize all newlines to \n
-			let result = str.replace(/\r\n/g, '\n');
-			
-			// Escape newlines properly
-			result = result.replace(/\n/g, '\\n');
-			
-			// Escape quotes that are part of the content
-			result = result.replace(/(?<!\\)"/g, '\\"');
-			
-			// Then unescape the quotes that are JSON structural elements
-			result = result.replace(/(?<=[{[,:]\s*)\\"/g, '"')
-				.replace(/\\"(?=\s*[}\],:}])/g, '"');
-			
-			return result
-				// Replace curly quotes
-				.replace(/[""]/g, '\\"')
-				// Remove any bad control characters
-				.replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, '')
-				// Remove any whitespace between quotes and colons
-				.replace(/"\s*:/g, '":')
-				.replace(/:\s*"/g, ':"')
-				// Fix any triple or more backslashes
-				.replace(/\\{3,}/g, '\\\\');
-		};
+function readPromptResponseMap(value: unknown): Record<string, unknown> | undefined {
+	if (!value || typeof value !== 'object' || !Object.prototype.hasOwnProperty.call(value, 'prompts_responses')) {
+		return undefined;
+	}
+	const responses = (value as { prompts_responses: unknown }).prompts_responses;
+	if (!responses || typeof responses !== 'object' || Array.isArray(responses)) return undefined;
+	return responses as Record<string, unknown>;
+}
 
-		// First try to parse the content directly
+function findWrappedResponseMap(value: unknown): Record<string, unknown> | undefined {
+	const direct = readPromptResponseMap(value);
+	if (direct || !value || typeof value !== 'object') return direct;
+
+	const children = Array.isArray(value) ? value : Object.values(value);
+	const matches = children.map(readPromptResponseMap).filter(map => map !== undefined);
+	return matches.length === 1 ? matches[0] : undefined;
+}
+
+function readTextResponse(text: string, unwrapString = true): Record<string, unknown> | undefined {
+	let source = text.trim();
+	while (/^<think>/i.test(source)) {
+		const thought = source.match(/^<think>[\s\S]*?<\/think>/i);
+		if (!thought) return undefined;
+		source = source.slice(thought[0].length).trimStart();
+	}
+
+	const readCandidate = (candidate: string) => {
 		try {
-			const sanitizedContent = sanitizeJsonString(responseContent);
-			debugLog('Interpreter', 'Sanitized content:', sanitizedContent);
-			parsedResponse = JSON.parse(sanitizedContent);
-		} catch (e) {
-			// If direct parsing fails, try to extract and parse the JSON content
-			const jsonMatch = responseContent.match(/\{[\s\S]*\}/);
-			if (!jsonMatch) {
-				throw new Error('No JSON object found in response');
-			}
-
-			// Try parsing with minimal sanitization first
-			try {
-				const minimalSanitized = jsonMatch[0]
-					.replace(/[""]/g, '"')
-					.replace(/\r\n/g, '\\n')
-					.replace(/\n/g, '\\n');
-				parsedResponse = JSON.parse(minimalSanitized);
-			} catch (minimalError) {
-				// If minimal sanitization fails, try full sanitization
-				const sanitizedMatch = sanitizeJsonString(jsonMatch[0]);
-				debugLog('Interpreter', 'Fully sanitized match:', sanitizedMatch);
-				
-				try {
-					parsedResponse = JSON.parse(sanitizedMatch);
-				} catch (fullError) {
-					// Last resort: try to manually rebuild the JSON structure
-					const prompts_responses: { [key: string]: string } = {};
-					
-					// Extract each prompt response separately
-					promptVariables.forEach((variable, index) => {
-						const promptKey = `prompt_${index + 1}`;
-						const promptRegex = new RegExp(`"${promptKey}"\\s*:\\s*"([^]*?)(?:"\\s*,|"\\s*})`, 'g');
-						const match = promptRegex.exec(jsonMatch[0]);
-						if (match) {
-							let content = match[1]
-								.replace(/"/g, '\\"')
-								.replace(/\r\n/g, '\\n')
-								.replace(/\n/g, '\\n');
-							prompts_responses[promptKey] = content;
-						}
-					});
-
-					const rebuiltJson = JSON.stringify({ prompts_responses });
-					debugLog('Interpreter', 'Rebuilt JSON:', rebuiltJson);
-					parsedResponse = JSON.parse(rebuiltJson);
-				}
-			}
+			const parsed = parseJsonResponse(candidate);
+			const responses = unwrapString && typeof parsed === 'string'
+				? readTextResponse(parsed, false)
+				: findWrappedResponseMap(parsed);
+			return { responses };
+		} catch (error) {
+			debugLog('Interpreter', 'JSON candidate could not be decoded:', error);
+			return undefined;
 		}
+	};
 
-		// Validate the response structure
-		if (!parsedResponse?.prompts_responses) {
-			debugLog('Interpreter', 'No prompts_responses found in parsed response', parsedResponse);
-			throw new Error('The model response did not contain any prompt responses.');
-		}
+	const direct = readCandidate(source);
+	if (direct) return direct.responses;
+	for (const fence of source.matchAll(/^[ \t]*(`{3,}|~{3,})[ \t]*(?:json)?[ \t]*\r?\n([\s\S]*?)^[ \t]*\1[ \t]*\r?$/gim)) {
+		const responses = readCandidate(fence[2])?.responses;
+		if (responses) return responses;
+	}
+	for (const candidate of extractJsonObjects(source)) {
+		const responses = readCandidate(candidate)?.responses;
+		if (responses) return responses;
+	}
+	return undefined;
+}
 
-		// Convert escaped newlines to actual newlines in the responses
-		Object.keys(parsedResponse.prompts_responses).forEach(key => {
-			if (typeof parsedResponse.prompts_responses[key] === 'string') {
-				parsedResponse.prompts_responses[key] = parsedResponse.prompts_responses[key]
-					.replace(/\\n/g, '\n')
-					.replace(/\r/g, '');
-			}
-		});
-
-		// Map the responses to their prompts
-		const promptResponses = promptVariables.map(variable => ({
-			key: variable.key,
-			prompt: variable.prompt,
-			user_response: parsedResponse.prompts_responses[variable.key] || ''
-		}));
-
-		debugLog('Interpreter', 'Successfully mapped prompt responses:', promptResponses);
-		return { promptResponses };
-	} catch (parseError) {
-		console.error('Failed to parse LLM response:', parseError);
-		debugLog('Interpreter', 'Parse error details:', {
-			error: parseError,
-			responseContent: responseContent
-		});
+export function parseLLMResponse(responseContent: unknown, promptVariables: PromptVariable[]) {
+	const responses = typeof responseContent === 'string'
+		? readTextResponse(responseContent)
+		: findWrappedResponseMap(responseContent);
+	if (!responses) {
 		throw new Error('The model returned a response that could not be parsed. It may be incomplete or malformed.');
 	}
+
+	const promptResponses = promptVariables.map(variable => {
+		const value = Object.prototype.hasOwnProperty.call(responses, variable.key) ? responses[variable.key] : undefined;
+		return {
+			key: variable.key,
+			prompt: variable.prompt,
+			user_response: typeof value === 'string' ? value.replace(/\r\n?/g, '\n') : value ?? '',
+		};
+	});
+	debugLog('Interpreter', 'Successfully mapped prompt responses:', promptResponses);
+	return { promptResponses };
 }
 
 export function collectPromptVariables(template: Template | null): PromptVariable[] {

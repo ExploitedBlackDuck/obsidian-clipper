@@ -15,7 +15,7 @@ export function unescapeValue(value: string): string {
 }
 
 export function escapeDoubleQuotes(str: string): string {
-	return str.replace(/"/g, '\\"');
+	return JSON.stringify(str).slice(1, -1);
 }
 
 export function sanitizeFileName(fileName: string): string {

@@ -12,15 +12,18 @@ const code = ts.transpileModule(declaration.getText(source), {
 function setup(view: 'popup' | 'side-panel' | 'iframe', windowId?: number) {
 	const refreshFields = vi.fn();
 	const showError = vi.fn();
-	let receive!: (message: unknown) => void;
+	const handleClipObsidian = vi.fn(async () => {});
+	let receive!: (message: unknown, sender?: unknown, respond?: (response: unknown) => void) => void;
 	const browser = { runtime: { onMessage: { addListener(listener: typeof receive) { receive = listener; } } } };
-	const originalTab = new Function('browser', 'refreshFields', 'showError', 'isSidePanel', 'isIframe', 'currentWindowId', `
+	const originalTab = new Function('browser', 'refreshFields', 'showError', 'isSidePanel', 'isIframe', 'currentWindowId', 'handleClipObsidian', `
 		let currentTabId = 102;
+		let currentVariablesTabId = 102;
+		let refreshGeneration = 0;
 		${code}
 		setupMessageListeners();
 		return () => currentTabId;
-	`)(browser, refreshFields, showError, view !== 'popup', view === 'iframe', windowId) as () => number;
-	return { receive, refreshFields, showError, currentTab: originalTab };
+	`)(browser, refreshFields, showError, view !== 'popup', view === 'iframe', windowId, handleClipObsidian) as () => number;
+	return { receive, refreshFields, showError, currentTab: originalTab, handleClipObsidian };
 }
 
 test.each(['popup', 'iframe'] as const)('%s remains bound to its original tab', view => {
@@ -33,29 +36,68 @@ test.each(['popup', 'iframe'] as const)('%s remains bound to its original tab', 
 	expect(clipper.refreshFields).toHaveBeenCalledExactlyOnceWith(102);
 });
 
-test('a side panel applies only updates from its own window', () => {
-	const panel = setup('side-panel', 2);
-	panel.receive({ action: 'activeTabChanged', windowId: 1, tabId: 201, isRestrictedUrl: true });
-	panel.receive({ action: 'activeTabChanged', tabId: 301, isValidUrl: true });
-	expect(panel.currentTab()).toBe(102);
-	expect(panel.showError).not.toHaveBeenCalled();
-	expect(panel.refreshFields).not.toHaveBeenCalled();
-	panel.receive({ action: 'activeTabChanged', windowId: 2, tabId: 103, isValidUrl: true });
-	expect(panel.currentTab()).toBe(103);
-	expect(panel.refreshFields).toHaveBeenCalledExactlyOnceWith(103);
+test('a native side panel follows its own window and recovers after no active tab', async () => {
+	const declaration = source.statements.find(node =>
+		ts.isFunctionDeclaration(node) && node.name?.text === 'setupSidePanelTabListeners',
+	)!;
+	const compiled = ts.transpileModule(declaration.getText(source), {
+		compilerOptions: { target: ts.ScriptTarget.ES2020 },
+	}).outputText;
+	let activate!: (info: {windowId: number}) => void;
+	let update!: (id: number, change: {status: string}, tab: {active: boolean; windowId: number}) => void;
+	const browser = {
+		tabs: {
+			onActivated: { addListener(cb: typeof activate) { activate = cb; } },
+			onUpdated: { addListener(cb: typeof update) { update = cb; } },
+		},
+		runtime: { sendMessage: vi.fn(async () => {}) },
+	};
+	const resolveActiveTab = vi.fn<() => Promise<{id: number} | undefined>>().mockResolvedValue(undefined);
+	const refreshFields = vi.fn(async (_tabId: number) => {});
+	const showError = vi.fn();
+	const start = new Function('browser', 'resolveActiveTab', 'refreshFields', 'showError', `
+		let currentTabId;
+		let currentVariablesTabId;
+		let refreshGeneration = 0;
+		${compiled}
+		return setupSidePanelTabListeners(2);
+	`);
+	await start(browser, resolveActiveTab, refreshFields, showError);
+	expect(showError).toHaveBeenCalledExactlyOnceWith('pageCannotBeClipped');
+	activate({ windowId: 1 });
+	update(201, { status: 'complete' }, { active: true, windowId: 1 });
+	expect(resolveActiveTab).toHaveBeenCalledExactlyOnceWith(2);
+	resolveActiveTab.mockResolvedValue({ id: 103 });
+	activate({ windowId: 2 });
+	await Promise.resolve();
+	expect(refreshFields).toHaveBeenCalledExactlyOnceWith(103);
+	resolveActiveTab.mockResolvedValue({ id: 104 });
+	update(104, { status: 'complete' }, { active: true, windowId: 2 });
+	await Promise.resolve();
+	expect(refreshFields).toHaveBeenLastCalledWith(104);
 });
 
-test('a side panel without a resolved window ignores broadcasts', () => {
-	const panel = setup('side-panel');
-	panel.receive({ action: 'activeTabChanged', tabId: 201, isValidUrl: true });
-	expect(panel.currentTab()).toBe(102);
-	expect(panel.refreshFields).not.toHaveBeenCalled();
+test('Quick Clip is consumed only by its selected tab and requested view', async () => {
+	const popup = setup('popup', 2);
+	const iframe = setup('iframe', 2);
+	const sidePanel = setup('side-panel', 2);
+	const request = { action: 'triggerQuickClip', tabId: 102, windowId: 2, view: 'popup' };
+	const respond = vi.fn();
+	iframe.receive(request, {}, respond);
+	sidePanel.receive(request, {}, respond);
+	popup.receive({ ...request, tabId: 201 }, {}, respond);
+	popup.receive({ ...request, windowId: 1 }, {}, respond);
+	expect(respond).not.toHaveBeenCalled();
+	popup.receive(request, {}, respond);
+	await Promise.resolve();
+	expect(popup.handleClipObsidian).toHaveBeenCalledTimes(1);
+	expect(respond).toHaveBeenCalledExactlyOnceWith({ handled: true, success: true });
 });
 
 const background = ts.createSourceFile('background.ts', readFileSync('src/background.ts', 'utf8'), ts.ScriptTarget.Latest, true);
 const routingBranches: string[] = [];
 function findRoutingBranches(node: ts.Node) {
-	if (ts.isIfStatement(node) && /^typedRequest\.action === ["'](?:sidePanelOpened|getActiveTab|getActiveTabAndToggleIframe|openObsidianUrl|copy-to-clipboard)["']/.test(node.expression.getText(background))) {
+	if (ts.isIfStatement(node) && /^typedRequest\.action === ["'](?:getActiveTab|getActiveTabAndToggleIframe|openObsidianUrl|copy-to-clipboard)["']/.test(node.expression.getText(background))) {
 		routingBranches.push(node.getText(background));
 		return;
 	}
@@ -67,29 +109,18 @@ const backgroundCode = ts.transpileModule(routingBranches.join('\n'), {
 }).outputText;
 
 function setupBackground() {
-	const sidePanelOpenWindows = new Set<number>();
-	const updateCurrentActiveTab = vi.fn();
 	const resolveActiveTab = vi.fn(async () => ({ id: 102 }));
 	const routeMessageToTab = vi.fn(async () => ({ success: true }));
 	const openObsidianUrl = vi.fn(async () => {});
-	const receive = new Function('sidePanelOpenWindows', 'updateCurrentActiveTab', 'resolveActiveTab', 'routeMessageToTab', 'openObsidianUrl', `
+	const receive = new Function('resolveActiveTab', 'routeMessageToTab', 'openObsidianUrl', `
 		return (typedRequest, sender, sendResponse) => {
 			${backgroundCode}
 		};
-	`)(sidePanelOpenWindows, updateCurrentActiveTab, resolveActiveTab, routeMessageToTab, openObsidianUrl) as (
+	`)(resolveActiveTab, routeMessageToTab, openObsidianUrl) as (
 		request: unknown, sender: unknown, respond: (value: unknown) => void,
 	) => void;
-	return { sidePanelOpenWindows, updateCurrentActiveTab, resolveActiveTab, routeMessageToTab, openObsidianUrl, receive };
+	return { resolveActiveTab, routeMessageToTab, openObsidianUrl, receive };
 }
-
-test('a native side panel registers and unregisters its own window without sender.tab', () => {
-	const app = setupBackground();
-	app.receive({ action: 'sidePanelOpened', windowId: 2 }, {}, vi.fn());
-	app.receive({ action: 'sidePanelOpened', windowId: 1 }, {}, vi.fn());
-	app.receive({ action: 'sidePanelClosed', windowId: 1 }, {}, vi.fn());
-	expect([...app.sidePanelOpenWindows]).toEqual([2]);
-	expect(app.updateCurrentActiveTab.mock.calls).toEqual([[2], [1]]);
-});
 
 test('getActiveTab uses the host tab of an embedded view', () => {
 	const app = setupBackground();
@@ -163,4 +194,43 @@ test('Reader responds to clipboard fallback only for its own tab', async () => {
 	const result = await new Promise(resolve => receive({ action: 'extensionPageMessage', targetTabId: 201, message }, {}, resolve));
 	expect(result).toEqual({ success: false });
 	expect(copyTextInDocument).toHaveBeenCalledExactlyOnceWith(message.text);
+});
+
+test('context-menu open and Quick Clip preserve the originating tab across windows', async () => {
+	const declarations = background.statements.filter(node =>
+		ts.isFunctionDeclaration(node) && node.name?.text === 'openPopup' ||
+		ts.isExpressionStatement(node) && /^browser\.(?:commands\.onCommand|contextMenus\.onClicked)\.addListener/.test(node.getText(background)),
+	);
+	const compiled = ts.transpileModule(declarations.map(node => node.getText(background)).join('\n'), {
+		compilerOptions: { target: ts.ScriptTarget.ES2020 },
+	}).outputText;
+	const selected = { id: 201, windowId: 1, url: 'https://example.test/article' };
+	const other = { id: 102, windowId: 2, url: 'https://example.test/other' };
+	let onCommand!: (command: string, tab?: typeof selected) => Promise<void>;
+	let onMenu!: (info: { menuItemId: string }, tab: typeof selected) => Promise<void>;
+	const resolveActiveTab = vi.fn(async (id?: number) => id === 1 ? selected : other);
+	const routeMessageToTab = vi.fn(async () => ({ success: true }));
+	const openPopup = vi.fn(async () => {});
+	const sendMessage = vi.fn(async () => ({ handled: true, success: true }));
+	const browser = {
+		commands: { onCommand: { addListener: (cb: typeof onCommand) => { onCommand = cb; } } },
+		contextMenus: { onClicked: { addListener: (cb: typeof onMenu) => { onMenu = cb; } } },
+		action: { openPopup },
+		runtime: { sendMessage },
+	};
+	const install = new Function('browser', 'resolveActiveTab', 'routeMessageToTab', 'isNormalPageUrl',
+		'isReaderPageUrl', 'getReaderModeForTab', 'currentOpenBehavior', compiled);
+	install(browser, resolveActiveTab, routeMessageToTab, () => true, () => null, () => false, 'popup');
+	await onMenu({ menuItemId: 'open-obsidian-clipper' }, selected);
+	expect(openPopup).toHaveBeenCalledExactlyOnceWith({ windowId: 1 });
+	expect(resolveActiveTab).toHaveBeenCalledExactlyOnceWith(1);
+
+	resolveActiveTab.mockClear();
+	install(browser, resolveActiveTab, routeMessageToTab, () => true, () => null, () => false, 'embedded');
+	await onCommand('quick_clip', selected);
+	expect(resolveActiveTab).not.toHaveBeenCalled();
+	expect(routeMessageToTab).toHaveBeenCalledExactlyOnceWith(201, { action: 'open-iframe' });
+	expect(sendMessage).toHaveBeenCalledExactlyOnceWith({
+		action: 'triggerQuickClip', tabId: 201, windowId: 1, view: 'iframe',
+	});
 });

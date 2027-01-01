@@ -45,10 +45,10 @@ declare global {
 		}, { once: true });
 	}
 
-	async function toggleIframe() {
+	async function toggleIframe(keepOpen = false) {
 		const existingContainer = document.getElementById(containerId);
 		if (existingContainer) {
-			removeContainer(existingContainer);
+			if (!keepOpen) removeContainer(existingContainer);
 			return;
 		}
 
@@ -123,10 +123,10 @@ declare global {
 			return true;
 		}
 
-		if (request.action === "toggle-iframe") {
-			toggleIframe().then(() => {
-				sendResponse({ success: true });
-			});
+		if (request.action === "toggle-iframe" || request.action === "open-iframe") {
+			toggleIframe(request.action === "open-iframe")
+				.then(() => sendResponse({ success: true }))
+				.catch(error => sendResponse({ success: false, error: String(error) }));
 			return true;
 		}
 

@@ -2733,12 +2733,13 @@ export class Reader {
 
 	// --- Reader page helpers (extension page context) ---
 
-	static async toggleReaderPageIframe(doc: Document): Promise<void> {
+	static async toggleReaderPageIframe(doc: Document, keepOpen = false): Promise<void> {
 		const containerId = 'obsidian-clipper-container';
 		const iframeId = 'obsidian-clipper-iframe';
 
 		const existing = doc.getElementById(containerId);
 		if (existing) {
+			if (keepOpen) return;
 			existing.classList.add('is-closing');
 			updateSidebarWidth(doc, null);
 			cleanupResizeHandlers(doc);

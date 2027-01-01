@@ -16,7 +16,7 @@ import { initializeInterpreter, handleInterpreterUI, collectPromptVariables } fr
 import { adjustNoteNameHeight } from '../utils/ui-utils';
 import { debugLog, isDebugMode } from '../utils/debug';
 import { showVariables, initializeVariablesPanel, updateVariablesPanel } from '../managers/inspect-variables';
-import { isBlankPage, isValidUrl, isRestrictedUrl } from '../utils/active-tab-manager';
+import { isBlankPage, isValidUrl, isRestrictedUrl, resolveActiveTab } from '../utils/active-tab-manager';
 import { memoizeWithExpiration } from '../utils/memoize';
 import { debounce } from '../utils/debounce';
 import { sanitizeFileName } from '../utils/string-utils';
@@ -34,6 +34,7 @@ let currentTemplate: Template | null = null;
 let templates: Template[] = [];
 let currentVariables: { [key: string]: string } = {};
 let currentVariablesTabId: number | undefined;
+let refreshGeneration = 0;
 let currentTabId: number | undefined;
 let currentWindowId: number | undefined;
 let lastSelectedVault: string | null = null;
@@ -157,7 +158,7 @@ function setPopupDimensions() {
 
 const debouncedSetPopupDimensions = debounce(setPopupDimensions, 100); // 100ms delay
 
-async function initializeExtension(tabId: number) {
+async function initializeExtension(tabId: number | undefined) {
 	try {
 		// Initialize translations
 		await translatePage();
@@ -209,25 +210,22 @@ async function initializeExtension(tabId: number) {
 		}
 		debugLog('Vaults', 'Last selected vault:', lastSelectedVault);
 
-		const tab = await getTabInfo(tabId);
-		if (!tab.url || isBlankPage(tab.url)) {
-			showError('pageCannotBeClipped');
-			return;
-		}
-		if (!isValidUrl(tab.url)) {
-			showError('onlyHttpSupported');
-			return;
-		}
-		if (isRestrictedUrl(tab.url)) {
-			showError('pageCannotBeClipped');
-			return;
+		if (!isSidePanel || isIframe) {
+			if (tabId === undefined) return false;
+			const tab = await getTabInfo(tabId);
+			if (!tab.url || isBlankPage(tab.url) || isRestrictedUrl(tab.url)) {
+				showError('pageCannotBeClipped');
+				return false;
+			}
+			if (!isValidUrl(tab.url)) {
+				showError('onlyHttpSupported');
+				return false;
+			}
+			await checkHighlighterModeState(tabId);
 		}
 
-		// Setup message listeners
 		setupMessageListeners();
 		setupStorageListeners();
-
-		await checkHighlighterModeState(tabId);
 
 		return true;
 	} catch (error) {
@@ -256,11 +254,15 @@ function setupStorageListeners() {
 function setupMessageListeners() {
 	browser.runtime.onMessage.addListener((request: any, sender: browser.Runtime.MessageSender, sendResponse: (response?: any) => void) => {
 		if (request.action === "triggerQuickClip") {
+			const view = isIframe ? 'iframe' : isSidePanel ? 'side-panel' : 'popup';
+			if (request.view !== view || request.tabId !== currentTabId || currentTabId === undefined ||
+				currentVariablesTabId !== currentTabId ||
+				(view === 'popup' && request.windowId !== currentWindowId)) return;
 			handleClipObsidian().then(() => {
-				sendResponse({success: true});
+				sendResponse({handled: true, success: true});
 			}).catch((error) => {
 				console.error('Error in handleClipObsidian:', error);
-				sendResponse({success: false, error: error.message});
+				sendResponse({handled: true, success: false, error: error.message});
 			});
 			return true;
 		} else if (request.action === "tabUrlChanged") {
@@ -269,27 +271,46 @@ function setupMessageListeners() {
 					refreshFields(currentTabId);
 				}
 			}
-		} else if (request.action === "activeTabChanged") {
-			if (isSidePanel && !isIframe && currentWindowId !== undefined && request.windowId === currentWindowId) {
-				currentTabId = request.tabId;
-				if (request.isRestrictedUrl) {
-					showError('pageCannotBeClipped');
-				} else if (request.isValidUrl) {
-					if (currentTabId !== undefined) {
-						refreshFields(currentTabId); // Force template check when URL changes
-					}
-				} else if (request.isBlankPage) {
-					showError('pageCannotBeClipped');
-				} else {
-					showError('onlyHttpSupported');
-				}
-			}
 		} else if (request.action === "updatePopupHighlighterUI") {
 			// This message is now handled by checkHighlighterModeState
 		} else if (request.action === "highlighterModeChanged") {
 			// This message is now handled by checkHighlighterModeState
 		}
 	});
+}
+
+// A native panel owns its window's tab listeners. There is no worker-side
+// registration to lose when the browser suspends the extension worker.
+function setupSidePanelTabListeners(windowId: number): Promise<void> {
+	let selection = 0;
+	const syncTab = async () => {
+		const latest = ++selection;
+		refreshGeneration++;
+		currentVariablesTabId = undefined;
+		try {
+			const tab = await resolveActiveTab(windowId);
+			if (latest !== selection) return;
+			currentTabId = tab?.id;
+			if (currentTabId === undefined) {
+				showError('pageCannotBeClipped');
+				return;
+			}
+			const tabId = currentTabId;
+			await refreshFields(tabId);
+			if (latest === selection && currentVariablesTabId === tabId) {
+				await browser.runtime.sendMessage({ action: 'paintSidePanelHighlights', tabId });
+			}
+		} catch (error) {
+			if (latest === selection) showError('pageCannotBeClipped');
+		}
+	};
+	browser.tabs.onActivated.addListener(info => {
+		if (info.windowId === windowId) void syncTab();
+	});
+	browser.tabs.onUpdated.addListener((_tabId, change, tab) => {
+		if (tab.active && tab.windowId === windowId && change.status === 'complete') void syncTab();
+	});
+	return syncTab();
 }
 
 document.addEventListener('DOMContentLoaded', async function() {
@@ -308,21 +329,24 @@ document.addEventListener('DOMContentLoaded', async function() {
 		} catch {
 			// windows API unavailable (e.g. embedded iframe); background falls back to the last focused window
 		}
-		const response = await browser.runtime.sendMessage({ action: "getActiveTab", windowId: currentWindowId }) as { tabId?: number; error?: string };
-		if (!response || response.error || !response.tabId) {
+		const nativeSidePanel = isSidePanel && !isIframe;
+		const response = nativeSidePanel ? undefined : await browser.runtime.sendMessage({
+			action: "getActiveTab", windowId: currentWindowId,
+		}) as { tabId?: number; error?: string };
+		if ((!response || response.error || !response.tabId) && (!isSidePanel || isIframe)) {
 			showError(getMessage('pleaseReload'));
 			return;
 		}
 		
-		currentTabId = response.tabId;
-		const tab = await getTabInfo(currentTabId);
+		currentTabId = response?.tabId;
+		const tab = currentTabId !== undefined ? await getTabInfo(currentTabId) : undefined;
 		const currentBrowser = await detectBrowser();
 		const isMobile = currentBrowser === 'mobile-safari';
 
 		const openBehavior: Settings['openBehavior'] = isMobile && loadedSettings.openBehavior !== 'reader' ? 'popup' : loadedSettings.openBehavior;
 
 		// Check if we should open in an iframe, but only if the URL is valid
-		if (isValidUrl(tab.url) && !isBlankPage(tab.url) && openBehavior === 'embedded' && !isIframe && !isSidePanel) {
+		if (tab?.url && isValidUrl(tab.url) && !isBlankPage(tab.url) && openBehavior === 'embedded' && !isIframe && !isSidePanel) {
 			try {
 				const response = await browser.runtime.sendMessage({ action: "getActiveTabAndToggleIframe", tabId: currentTabId }) as { success?: boolean; error?: string };
 				if (response && response.success) {
@@ -339,7 +363,7 @@ document.addEventListener('DOMContentLoaded', async function() {
 		}
 
 		// Check if we should open in reader mode
-		if (isValidUrl(tab.url) && !isBlankPage(tab.url) && openBehavior === 'reader' && !isIframe && !isSidePanel) {
+		if (tab?.url && isValidUrl(tab.url) && !isBlankPage(tab.url) && openBehavior === 'reader' && !isIframe && !isSidePanel) {
 			try {
 				const response = await browser.runtime.sendMessage({
 					action: "toggleReaderMode",
@@ -385,7 +409,7 @@ document.addEventListener('DOMContentLoaded', async function() {
 		}
 
 		// Initialize the rest of the popup
-		if (currentTabId) {
+		if (currentTabId !== undefined || (isSidePanel && !isIframe)) {
 			const initialized = await initializeExtension(currentTabId);
 			if (!initialized) {
 				return;
@@ -409,7 +433,13 @@ document.addEventListener('DOMContentLoaded', async function() {
 				}
 
 				// Initial content load
-				await refreshFields(currentTabId);
+				if (nativeSidePanel && currentWindowId !== undefined) {
+					await setupSidePanelTabListeners(currentWindowId);
+				} else if (currentTabId !== undefined) {
+					await refreshFields(currentTabId);
+				} else {
+					showError('pageCannotBeClipped');
+				}
 			} catch (error) {
 				console.error('Error initializing popup:', error);
 				showError(getMessage('pleaseReload'));
@@ -618,15 +648,6 @@ async function initializeUI() {
 			await showVariables();
 		});
 	}
-
-	if (isSidePanel && !isIframe && currentWindowId !== undefined) {
-		const windowId = currentWindowId;
-		browser.runtime.sendMessage({ action: "sidePanelOpened", windowId });
-		
-		window.addEventListener('unload', () => {
-			browser.runtime.sendMessage({ action: "sidePanelClosed", windowId });
-		});
-	}
 }
 
 function showError(messageKey: string): void {
@@ -678,6 +699,10 @@ async function waitForInterpreter(interpretBtn: HTMLButtonElement): Promise<void
 }
 
 async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebuildSkeleton = true }: { checkTemplateTriggers?: boolean; rebuildSkeleton?: boolean } = {}) {
+	const generation = ++refreshGeneration;
+	const isCurrent = () => generation === refreshGeneration && tabId === currentTabId;
+	currentVariablesTabId = undefined;
+
 	if (templates.length === 0) {
 		console.warn('No templates available');
 		showError('noTemplates');
@@ -686,6 +711,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 
 	try {
 		const tab = await getTabInfo(tabId);
+		if (!isCurrent()) return;
 		if (!tab.url || isBlankPage(tab.url)) {
 			showError('pageCannotBeClipped');
 			return;
@@ -710,6 +736,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 			};
 
 			const matchedTemplate = await findMatchingTemplate(tab.url, getSchemaOrgData);
+			if (!isCurrent()) return;
 			if (matchedTemplate) {
 				console.log('Matched template:', matchedTemplate);
 				currentTemplate = matchedTemplate;
@@ -723,6 +750,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 		}
 
 		const extractedData = await extractionPromise;
+		if (!isCurrent()) return;
 		if (extractedData) {
 			const currentUrl = tab.url;
 
@@ -745,16 +773,19 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 				extractedData.language || '',
 				extractedData.metaTags
 			);
+			if (!isCurrent()) return;
 			if (initializedContent) {
 				currentVariables = initializedContent.currentVariables;
-				currentVariablesTabId = tabId;
 				console.log('Updated currentVariables:', currentVariables);
 				await fillTemplateFieldValues(
 					tabId,
 					currentTemplate,
 					initializedContent.currentVariables,
-					extractedData.schemaOrgData
+					isCurrent,
 				);
+				if (!isCurrent()) return;
+				currentVariablesTabId = tabId;
+				clearError();
 
 				// Update variables panel if it's open
 				updateVariablesPanel(currentTemplate, initializedContent.currentVariables, tabId);
@@ -765,6 +796,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 			throw new Error('Unable to extract page content.');
 		}
 	} catch (error) {
+		if (!isCurrent()) return;
 		console.error('Error refreshing fields:', error);
 		const errorMessage = error instanceof Error ? error.message : 'An unknown error occurred';
 		showError(errorMessage);
@@ -906,14 +938,12 @@ function buildTemplateFieldsSkeleton(template: Template | null) {
 	}
 }
 
-async function fillTemplateFieldValues(currentTabId: number, template: Template | null, variables: { [key: string]: string }, schemaOrgData?: any) {
+async function fillTemplateFieldValues(currentTabId: number, template: Template | null, variables: { [key: string]: string }, isCurrent: () => boolean) {
 	if (!template) return;
 
 	const currentUrl = currentTabId ? (await getTabInfo(currentTabId)).url || '' : '';
 
-	currentVariables = variables;
-
-	if (!Array.isArray(template.properties)) return;
+	if (!isCurrent() || !Array.isArray(template.properties)) return;
 
 	// Compile all templates in parallel
 	const [compiledPropertyValues, formattedNoteName, formattedPath, formattedContent] = await Promise.all([
@@ -926,6 +956,8 @@ async function fillTemplateFieldValues(currentTabId: number, template: Template 
 			? memoizedCompileTemplate(currentTabId!, template.noteContentFormat, variables, currentUrl)
 			: Promise.resolve('')
 	]);
+
+	if (!isCurrent()) return;
 
 	// Fill property values into existing DOM elements
 	for (let i = 0; i < template.properties.length; i++) {
@@ -1269,6 +1301,8 @@ export async function copyToClipboard(content: string, tabId = currentTabId) {
 }
 
 async function handleSaveToDownloads() {
+	const tabId = currentTabId;
+	if (tabId === undefined || currentVariablesTabId !== tabId) return;
 	try {
 		const noteNameField = document.getElementById('note-name-field') as HTMLInputElement;
 		const pathField = document.getElementById('path-name-field') as HTMLInputElement;
@@ -1281,14 +1315,15 @@ async function handleSaveToDownloads() {
 		const properties = getPropertiesFromDOM();
 
 		const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
+		const noteContent = noteContentField.value;
 		const frontmatter = await generateFrontmatter(properties);
-		const fileContent = frontmatter + noteContentField.value;
+		const fileContent = frontmatter + noteContent;
 
 		await saveFile({
 			content: fileContent,
 			fileName,
 			mimeType: 'text/markdown',
-			tabId: currentTabId,
+			tabId,
 			onError: (error) => showError('failedToSaveFile')
 		});
 
@@ -1341,7 +1376,7 @@ function determineMainAction() {
 
 async function handleClipObsidian(): Promise<void> {
 	const tabId = currentTabId;
-	if (!currentTemplate || tabId === undefined) return;
+	if (!currentTemplate || tabId === undefined || currentVariablesTabId !== tabId) return;
 
 	const vaultDropdown = document.getElementById('vault-select') as HTMLSelectElement;
 	const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
@@ -1365,10 +1400,12 @@ async function handleClipObsidian(): Promise<void> {
 			}
 		}
 
+		if (currentTabId !== tabId || currentVariablesTabId !== tabId) return;
 		// Gather content
 		const properties = getPropertiesFromDOM();
 
 		const frontmatter = await generateFrontmatter(properties);
+		if (currentTabId !== tabId || currentVariablesTabId !== tabId) return;
 		const fileContent = frontmatter + noteContentField.value;
 
 		// Save to Obsidian
@@ -1432,11 +1469,13 @@ function getActionIcon(actionType: string): string {
 
 async function copyContent() {
 	const tabId = currentTabId;
+	if (tabId === undefined || currentVariablesTabId !== tabId) return;
 	const properties = getPropertiesFromDOM();
 
 	const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
+	const noteContent = noteContentField.value;
 	const frontmatter = await generateFrontmatter(properties);
-	const fileContent = frontmatter + noteContentField.value;
+	const fileContent = frontmatter + noteContent;
 	await copyToClipboard(fileContent, tabId);
 }
 

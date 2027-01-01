@@ -6,8 +6,8 @@ export async function openObsidianUrl(url: string, tabId: number): Promise<void>
 		const platform = await browser.runtime.getPlatformInfo();
 		if (platform.os === 'android') {
 			// Android Chromium needs a new tab to hand the Obsidian URI to the app.
-			const { windowId } = await browser.tabs.get(tabId);
-			await browser.tabs.create({ url, windowId, openerTabId: tabId });
+			// Preserve Android's URI handoff without optional desktop tab fields.
+			await browser.tabs.create({ url });
 			return;
 		}
 	}

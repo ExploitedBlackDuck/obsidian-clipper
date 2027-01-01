@@ -1,20 +1,5 @@
 import browser from './browser-polyfill';
 
-export async function updateCurrentActiveTab(windowId: number) {
-	const tabs = await browser.tabs.query({ active: true, windowId: windowId });
-	if (tabs[0] && tabs[0].id && tabs[0].url) {
-		browser.runtime.sendMessage({
-			action: "activeTabChanged",
-			windowId,
-			tabId: tabs[0].id,
-			url: tabs[0].url,
-			isValidUrl: isValidUrl(tabs[0].url),
-			isBlankPage: isBlankPage(tabs[0].url),
-			isRestrictedUrl: isRestrictedUrl(tabs[0].url)
-		});
-	}
-}
-
 // Resolves the tab the user invoked the clipper from. `currentWindow` is
 // meaningless in a service worker, so use the caller's windowId when known and
 // otherwise the last focused window. Never fall back to an arbitrary window.

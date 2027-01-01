@@ -1,9 +1,9 @@
 import { describe, test, expect, vi, beforeEach } from 'vitest';
 import browser from './browser-polyfill';
-import { isValidUrl, isBlankPage, isRestrictedUrl, resolveActiveTab, updateCurrentActiveTab } from './active-tab-manager';
+import { isValidUrl, isBlankPage, isRestrictedUrl, resolveActiveTab } from './active-tab-manager';
 
 vi.mock('./browser-polyfill', () => ({
-	default: { tabs: { query: vi.fn() }, runtime: { sendMessage: vi.fn() } }
+	default: { tabs: { query: vi.fn() } }
 }));
 
 describe('isValidUrl', () => {
@@ -117,24 +117,5 @@ describe('resolveActiveTab', () => {
 		vi.mocked(browser.tabs.query).mockResolvedValue([]);
 		await resolveActiveTab(-1);
 		expect(browser.tabs.query).toHaveBeenCalledExactlyOnceWith({ active: true, lastFocusedWindow: true });
-	});
-});
-
-test('active tab updates include the window that was queried', async () => {
-	vi.mocked(browser.tabs.query).mockResolvedValue([{
-		id: 201, windowId: 1, url: 'https://example.test/article',
-		index: 0, active: true, highlighted: true, pinned: false, incognito: false,
-	}]);
-	vi.mocked(browser.runtime.sendMessage).mockClear();
-	await updateCurrentActiveTab(1);
-	expect(browser.tabs.query).toHaveBeenLastCalledWith({ active: true, windowId: 1 });
-	expect(browser.runtime.sendMessage).toHaveBeenCalledExactlyOnceWith({
-		action: 'activeTabChanged',
-		windowId: 1,
-		tabId: 201,
-		url: 'https://example.test/article',
-		isValidUrl: true,
-		isBlankPage: false,
-		isRestrictedUrl: false,
 	});
 });

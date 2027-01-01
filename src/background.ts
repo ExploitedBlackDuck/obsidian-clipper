@@ -1,7 +1,7 @@
 import browser from 'webextension-polyfill';
 import { detectBrowser } from './utils/browser-detection';
 import { openObsidianUrl } from './utils/obsidian-url';
-import { updateCurrentActiveTab, resolveActiveTab, isValidUrl, isBlankPage, isNormalPageUrl } from './utils/active-tab-manager';
+import { resolveActiveTab, isValidUrl, isBlankPage, isNormalPageUrl } from './utils/active-tab-manager';
 import { TextHighlightData } from './utils/highlighter';
 import { debounce } from './utils/debounce';
 import { Settings } from './types/types';
@@ -118,7 +118,6 @@ if (typeof browser !== 'undefined' && browser.webRequest?.onBeforeSendHeaders) {
 	} catch { /* webRequest not available */ }
 }
 
-let sidePanelOpenWindows: Set<number> = new Set();
 let highlighterModeState: { [tabId: number]: boolean } = {};
 let readerModeState: { [tabId: number]: boolean } = {};
 let hasHighlights = false;
@@ -304,9 +303,6 @@ async function exitReaderPageIfNeeded(tabId: number, readerUrl?: string): Promis
 
 async function initialize() {
 	try {
-		// Set up tab listeners
-		await setupTabListeners();
-
 		browser.tabs.onRemoved.addListener((tabId) => {
 			delete highlighterModeState[tabId];
 			highlighterModeQueues.delete(tabId);
@@ -497,16 +493,10 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 			return true;
 		}
 
-		if (typedRequest.action === "sidePanelOpened" || typedRequest.action === "sidePanelClosed") {
-			const { windowId } = typedRequest;
-			if (typeof windowId === 'number' && windowId >= 0) {
-				if (typedRequest.action === "sidePanelOpened") {
-					sidePanelOpenWindows.add(windowId);
-					updateCurrentActiveTab(windowId);
-				} else {
-					sidePanelOpenWindows.delete(windowId);
-				}
-			}
+		if (typedRequest.action === 'paintSidePanelHighlights' && typedRequest.tabId !== undefined) {
+			debouncedPaintHighlights(typedRequest.tabId);
+			sendResponse({ success: true });
+			return true;
 		}
 
 		if (typedRequest.action === "highlighterModeChanged" && sender.tab && typedRequest.isActive !== undefined) {
@@ -568,7 +558,7 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 		}
 
 		if (typedRequest.action === "openPopup") {
-			openPopup()
+			openPopup(sender.tab, typedRequest.windowId)
 				.then(() => {
 					sendResponse({ success: true });
 				})
@@ -800,19 +790,24 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 });
 
 browser.commands.onCommand.addListener(async (command, tab) => {
-	// Some browsers (e.g. Orion) don't pass the tab parameter, so fall back to querying
-	if (!tab?.id) {
-		const tabs = await browser.tabs.query({active: true, currentWindow: true});
-		tab = tabs[0];
-	}
+	// Some browsers omit the tab argument. Resolve the focused window once.
+	if (tab?.id === undefined) tab = await resolveActiveTab();
 
-	if (command === 'quick_clip') {
-		if (tab?.id) {
-			openPopup();
-			setTimeout(() => {
-				browser.runtime.sendMessage({action: "triggerQuickClip"})
-					.catch(error => console.error("Failed to send quick clip message:", error));
-			}, 500);
+	if (command === 'quick_clip' && tab?.id !== undefined) {
+		try {
+			const view = await openPopup(tab, undefined, true);
+			// Extraction and template compilation can outlast the popup's opening.
+			// Only the intended view can acknowledge the request.
+			for (let attempt = 0; attempt < 40; attempt++) {
+				const response = await browser.runtime.sendMessage({
+					action: 'triggerQuickClip', tabId: tab.id, windowId: tab.windowId, view,
+				}).catch(() => undefined) as { handled?: boolean } | undefined;
+				if (response?.handled) return;
+				await new Promise(resolve => setTimeout(resolve, 250));
+			}
+			console.error('Quick Clip view did not become ready');
+		} catch (error) {
+			console.error('Failed to open Quick Clip:', error);
 		}
 	}
 	if (command === "toggle_highlighter" && tab?.id) {
@@ -837,10 +832,7 @@ const debouncedUpdateContextMenu = debounce(async (tabId: number) => {
 
 		let currentTabId = tabId;
 		if (currentTabId === -1) {
-			const tabs = await browser.tabs.query({ active: true, currentWindow: true });
-			if (tabs.length > 0) {
-				currentTabId = tabs[0].id!;
-			}
+			currentTabId = (await resolveActiveTab())?.id ?? -1;
 		}
 
 		const isHighlighterMode = getHighlighterModeForTab(currentTabId);
@@ -909,7 +901,11 @@ const debouncedUpdateContextMenu = debounce(async (tabId: number) => {
 
 browser.contextMenus.onClicked.addListener(async (info, tab) => {
 	if (info.menuItemId === "open-obsidian-clipper") {
-		openPopup();
+		try {
+			await openPopup(tab);
+		} catch (error) {
+			console.error('Failed to open clipper from context menu:', error);
+		}
 	} else if (info.menuItemId === "enter-highlighter" && tab && tab.id) {
 		await setHighlighterMode(tab.id, true);
 	} else if (info.menuItemId === "exit-highlighter" && tab && tab.id) {
@@ -934,35 +930,12 @@ browser.runtime.onInstalled.addListener(() => {
 	debouncedUpdateContextMenu(-1); // Use a dummy tabId for initial creation
 });
 
-async function isSidePanelOpen(windowId: number): Promise<boolean> {
-	return sidePanelOpenWindows.has(windowId);
-}
-
-async function setupTabListeners() {
-	const browserType = await detectBrowser();
-	if (['chrome', 'brave', 'edge'].includes(browserType)) {
-		browser.tabs.onActivated.addListener(handleTabChange);
-		browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-			if (changeInfo.status === 'complete' && tab.active) {
-				handleTabChange({ tabId, windowId: tab.windowId });
-			}
-		});
-	}
-}
-
 const debouncedPaintHighlights = debounce(async (tabId: number) => {
 	if (!getHighlighterModeForTab(tabId)) {
 		await setHighlighterMode(tabId, false);
 	}
 	await paintHighlights(tabId);
 }, 250);
-
-async function handleTabChange(activeInfo: { tabId: number; windowId?: number }) {
-	if (activeInfo.windowId !== undefined && await isSidePanelOpen(activeInfo.windowId)) {
-		updateCurrentActiveTab(activeInfo.windowId);
-		await debouncedPaintHighlights(activeInfo.tabId);
-	}
-}
 
 async function paintHighlights(tabId: number) {
 	try {
@@ -1123,17 +1096,23 @@ async function updateActionPopup(openBehavior?: Settings['openBehavior']): Promi
 let currentOpenBehavior: Settings['openBehavior'] = 'popup';
 
 // In reader/embedded mode, opens embedded iframe instead of popup.
-async function openPopup(): Promise<void> {
+async function openPopup(tab?: browser.Tabs.Tab, windowId?: number, quickClip = false): Promise<'popup' | 'iframe'> {
+	tab ??= await resolveActiveTab(windowId);
+	if (tab?.id === undefined) throw new Error('No selected tab');
+
 	if (currentOpenBehavior === 'reader' || currentOpenBehavior === 'embedded') {
-		const tabs = await browser.tabs.query({ active: true, currentWindow: true });
-		const tab = tabs[0];
-		if (tab?.id && tab.url && isValidUrl(tab.url) && !isBlankPage(tab.url)) {
-			await sendMessageToContentScript(tab.id, { action: "toggle-iframe" });
-			return;
+		if (!isNormalPageUrl(tab.url) && !isReaderPageUrl(tab.url) && !getReaderModeForTab(tab.id)) {
+			throw new Error('Selected tab cannot be clipped');
 		}
-		// Fall through to popup if tab is invalid
+		const response = await routeMessageToTab(tab.id, { action: quickClip ? 'open-iframe' : 'toggle-iframe' });
+		if (!response?.success) throw new Error('Selected tab did not open the clipper');
+		return 'iframe';
 	}
-	await browser.action.openPopup();
+
+	// The toolbar popup always attaches to the active tab of its window.
+	if ((await resolveActiveTab(tab.windowId))?.id !== tab.id) throw new Error('Selected tab is no longer active');
+	await browser.action.openPopup({ windowId: tab.windowId });
+	return 'popup';
 }
 
 browser.action.onClicked.addListener(async (tab) => {

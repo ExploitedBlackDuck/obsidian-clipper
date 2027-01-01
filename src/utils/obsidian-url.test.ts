@@ -29,8 +29,8 @@ describe('openObsidianUrl', () => {
 	])('opens a new tab on Android Chromium, including desktop-site mode: %s', async (userAgent) => {
 		vi.stubGlobal('navigator', { userAgent });
 		await openObsidianUrl(url, 42);
-		expect(browser.tabs.get).toHaveBeenCalledWith(42);
-		expect(browser.tabs.create).toHaveBeenCalledWith({ url, windowId: 2, openerTabId: 42 });
+		expect(browser.tabs.get).not.toHaveBeenCalled();
+		expect(browser.tabs.create).toHaveBeenCalledExactlyOnceWith({ url });
 		expect(browser.tabs.query).not.toHaveBeenCalled();
 		expect(browser.tabs.update).not.toHaveBeenCalled();
 	});

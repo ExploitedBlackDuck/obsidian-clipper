@@ -405,9 +405,10 @@ async function setupReaderPageMessageHandler(articleUrl: string, defuddleResult:
 			return true;
 		}
 
-		if (message.action === 'toggle-iframe') {
-			Reader.toggleReaderPageIframe(document);
-			sendResponse({ success: true });
+		if (message.action === 'toggle-iframe' || message.action === 'open-iframe') {
+			Reader.toggleReaderPageIframe(document, message.action === 'open-iframe')
+				.then(() => sendResponse({ success: true }))
+				.catch(error => sendResponse({ success: false, error: String(error) }));
 			return true;
 		}
 

@@ -1111,7 +1111,13 @@ async function openPopup(tab?: browser.Tabs.Tab, windowId?: number, quickClip = 
 
 	// The toolbar popup always attaches to the active tab of its window.
 	if ((await resolveActiveTab(tab.windowId))?.id !== tab.id) throw new Error('Selected tab is no longer active');
-	await browser.action.openPopup({ windowId: tab.windowId });
+	if (/Chrome\//i.test(navigator.userAgent) && typeof chrome !== 'undefined' && chrome.action?.openPopup) {
+		// The Chromium polyfill wrapper still declares openPopup as zero-argument.
+		await chrome.action.openPopup({ windowId: tab.windowId });
+	} else {
+		if ((await resolveActiveTab())?.id !== tab.id) throw new Error('Selected window is no longer focused');
+		await browser.action.openPopup();
+	}
 	return 'popup';
 }
 

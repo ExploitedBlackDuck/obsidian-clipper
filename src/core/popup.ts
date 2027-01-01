@@ -298,7 +298,12 @@ function setupSidePanelTabListeners(windowId: number): Promise<void> {
 			const tabId = currentTabId;
 			await refreshFields(tabId);
 			if (latest === selection && currentVariablesTabId === tabId) {
-				await browser.runtime.sendMessage({ action: 'paintSidePanelHighlights', tabId });
+				const isSelected = () => latest === selection && currentTabId === tabId;
+				await Promise.all([
+					checkHighlighterModeState(tabId, isSelected),
+					checkReaderModeState(tabId, isSelected),
+					browser.runtime.sendMessage({ action: 'paintSidePanelHighlights', tabId }),
+				]);
 			}
 		} catch (error) {
 			if (latest === selection) showError('pageCannotBeClipped');
@@ -994,9 +999,10 @@ async function fillTemplateFieldValues(currentTabId: number, template: Template 
 		noteContentField.value = template.noteContentFormat ? formattedContent : '';
 	}
 
-	if (generalSettings.interpreterEnabled) {
-		await initializeInterpreter(template, variables, currentTabId!, currentUrl);
+	await initializeInterpreter(template, variables, currentTabId!, currentUrl, isCurrent);
+	if (!isCurrent()) return;
 
+	if (generalSettings.interpreterEnabled) {
 		const promptVariables = collectPromptVariables(template);
 
 		if (generalSettings.interpreterAutoRun && promptVariables.length > 0) {
@@ -1008,13 +1014,15 @@ async function fillTemplateFieldValues(currentTabId: number, template: Template 
 				if (!modelConfig) {
 					throw new Error(`Model configuration not found for ${selectedModelId}`);
 				}
-				await handleInterpreterUI(template, variables, currentTabId!, currentUrl, modelConfig);
+				await handleInterpreterUI(template, variables, currentTabId!, currentUrl, modelConfig, isCurrent);
+				if (!isCurrent()) return;
 
 				if (interpretBtn) {
 					interpretBtn.classList.add('done');
 					interpretBtn.disabled = true;
 				}
 			} catch (error) {
+				if (!isCurrent()) return;
 				console.error('Error auto-processing with interpreter:', error);
 				const interpretBtn = document.getElementById('interpret-btn') as HTMLButtonElement;
 				if (interpretBtn) {
@@ -1157,7 +1165,7 @@ function setReaderButtonState(isActive: boolean) {
 	}
 }
 
-async function checkReaderModeState(tabId: number) {
+async function checkReaderModeState(tabId: number, isCurrent = () => currentTabId === tabId) {
 	try {
 		// When embedded in a reader.html page, we know reader mode is active
 		if (urlParams.get('readerUrl')) {
@@ -1173,14 +1181,14 @@ async function checkReaderModeState(tabId: number) {
 			message: { action: "getReaderModeState" }
 		}) as { isActive: boolean } | undefined;
 
-		setReaderButtonState(response?.isActive ?? false);
+		if (isCurrent()) setReaderButtonState(response?.isActive ?? false);
 	} catch (error) {
 		// Tab may not have content script loaded yet
 		console.error('Error checking reader mode state:', error);
 	}
 }
 
-async function checkHighlighterModeState(tabId: number) {
+async function checkHighlighterModeState(tabId: number, isCurrent = () => currentTabId === tabId) {
 	try {
 		const response = await browser.runtime.sendMessage({
 			action: "getHighlighterMode",
@@ -1189,13 +1197,14 @@ async function checkHighlighterModeState(tabId: number) {
 
 		const isHighlighterMode = response.isActive;
 		
-		loadedSettings = await loadSettings();
-		
+		const settings = await loadSettings();
+		if (!isCurrent()) return;
+		loadedSettings = settings;
 		updateHighlighterModeUI(isHighlighterMode);
 	} catch (error) {
 		console.error('Error checking highlighter mode state:', error);
 		// If there's an error, assume highlighter mode is off
-		updateHighlighterModeUI(false);
+		if (isCurrent()) updateHighlighterModeUI(false);
 	}
 }
 
@@ -1376,6 +1385,7 @@ function determineMainAction() {
 
 async function handleClipObsidian(): Promise<void> {
 	const tabId = currentTabId;
+	const generation = refreshGeneration;
 	if (!currentTemplate || tabId === undefined || currentVariablesTabId !== tabId) return;
 
 	const vaultDropdown = document.getElementById('vault-select') as HTMLSelectElement;
@@ -1400,12 +1410,12 @@ async function handleClipObsidian(): Promise<void> {
 			}
 		}
 
-		if (currentTabId !== tabId || currentVariablesTabId !== tabId) return;
+		if (generation !== refreshGeneration || currentTabId !== tabId || currentVariablesTabId !== tabId) return;
 		// Gather content
 		const properties = getPropertiesFromDOM();
 
 		const frontmatter = await generateFrontmatter(properties);
-		if (currentTabId !== tabId || currentVariablesTabId !== tabId) return;
+		if (generation !== refreshGeneration || currentTabId !== tabId || currentVariablesTabId !== tabId) return;
 		const fileContent = frontmatter + noteContentField.value;
 
 		// Save to Obsidian

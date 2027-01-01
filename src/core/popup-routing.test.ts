@@ -55,14 +55,18 @@ test('a native side panel follows its own window and recovers after no active ta
 	const resolveActiveTab = vi.fn<() => Promise<{id: number} | undefined>>().mockResolvedValue(undefined);
 	const refreshFields = vi.fn(async (_tabId: number) => {});
 	const showError = vi.fn();
-	const start = new Function('browser', 'resolveActiveTab', 'refreshFields', 'showError', `
+	const checkHighlighter = vi.fn(async () => {});
+	const checkReader = vi.fn(async () => {});
+	const start = new Function('browser', 'resolveActiveTab', 'fillFields', 'showError',
+		'checkHighlighterModeState', 'checkReaderModeState', `
 		let currentTabId;
 		let currentVariablesTabId;
 		let refreshGeneration = 0;
+		const refreshFields = async tabId => { await fillFields(tabId); currentVariablesTabId = tabId; };
 		${compiled}
 		return setupSidePanelTabListeners(2);
 	`);
-	await start(browser, resolveActiveTab, refreshFields, showError);
+	await start(browser, resolveActiveTab, refreshFields, showError, checkHighlighter, checkReader);
 	expect(showError).toHaveBeenCalledExactlyOnceWith('pageCannotBeClipped');
 	activate({ windowId: 1 });
 	update(201, { status: 'complete' }, { active: true, windowId: 1 });
@@ -75,6 +79,10 @@ test('a native side panel follows its own window and recovers after no active ta
 	update(104, { status: 'complete' }, { active: true, windowId: 2 });
 	await Promise.resolve();
 	expect(refreshFields).toHaveBeenLastCalledWith(104);
+	await vi.waitFor(() => {
+		expect(checkHighlighter).toHaveBeenLastCalledWith(104, expect.any(Function));
+		expect(checkReader).toHaveBeenLastCalledWith(104, expect.any(Function));
+	});
 });
 
 test('Quick Clip is consumed only by its selected tab and requested view', async () => {
@@ -219,18 +227,55 @@ test('context-menu open and Quick Clip preserve the originating tab across windo
 		runtime: { sendMessage },
 	};
 	const install = new Function('browser', 'resolveActiveTab', 'routeMessageToTab', 'isNormalPageUrl',
-		'isReaderPageUrl', 'getReaderModeForTab', 'currentOpenBehavior', compiled);
-	install(browser, resolveActiveTab, routeMessageToTab, () => true, () => null, () => false, 'popup');
+		'isReaderPageUrl', 'getReaderModeForTab', 'currentOpenBehavior', 'chrome', 'navigator', compiled);
+	const chromium = { action: { openPopup } };
+	const navigator = { userAgent: 'Mozilla/5.0 Chrome/149.0' };
+	browser.action.openPopup = vi.fn(async (...args: unknown[]) => {
+		if (args.length) throw new Error('Polyfill openPopup accepts no arguments');
+	});
+	install(browser, resolveActiveTab, routeMessageToTab, () => true, () => null, () => false, 'popup', chromium, navigator);
 	await onMenu({ menuItemId: 'open-obsidian-clipper' }, selected);
 	expect(openPopup).toHaveBeenCalledExactlyOnceWith({ windowId: 1 });
+	expect(browser.action.openPopup).not.toHaveBeenCalled();
 	expect(resolveActiveTab).toHaveBeenCalledExactlyOnceWith(1);
 
 	resolveActiveTab.mockClear();
-	install(browser, resolveActiveTab, routeMessageToTab, () => true, () => null, () => false, 'embedded');
+	install(browser, resolveActiveTab, routeMessageToTab, () => true, () => null, () => false, 'embedded', chromium, navigator);
 	await onCommand('quick_clip', selected);
 	expect(resolveActiveTab).not.toHaveBeenCalled();
 	expect(routeMessageToTab).toHaveBeenCalledExactlyOnceWith(201, { action: 'open-iframe' });
 	expect(sendMessage).toHaveBeenCalledExactlyOnceWith({
 		action: 'triggerQuickClip', tabId: 201, windowId: 1, view: 'iframe',
 	});
+});
+
+test('an Interpreter response cannot overwrite the next side-panel selection', async () => {
+	const interpreter = ts.createSourceFile('interpreter.ts', readFileSync('src/utils/interpreter.ts', 'utf8'), ts.ScriptTarget.Latest, true);
+	const declaration = interpreter.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'handleInterpreterUI')!;
+	const compiled = ts.transpileModule(declaration.getText(interpreter).replace(/^export /, ''), {
+		compilerOptions: { target: ts.ScriptTarget.ES2020 },
+	}).outputText;
+	const element = {
+		style: {}, classList: { add: vi.fn(), remove: vi.fn() }, textContent: '', value: 'Synthetic A',
+	};
+	const document = { getElementById: () => element };
+	let resolveResponse!: (response: { promptResponses: string[] }) => void;
+	const sendToLLM = () => new Promise(resolve => { resolveResponse = resolve; });
+	const replacePromptVariables = vi.fn();
+	const replaceModelVariables = vi.fn();
+	const clearInterval = vi.fn();
+	const load = new Function('document', 'generalSettings', 'collectPromptVariables', 'sendToLLM',
+		'replacePromptVariables', 'replaceModelVariables', 'clearInterval', 'window', 'getMessage',
+		'debugLog', compiled + '\nreturn handleInterpreterUI;');
+	const handle = load(document, { providers: [{ id: 'test' }] }, () => ['prompt'], sendToLLM,
+		replacePromptVariables, replaceModelVariables, clearInterval, { setInterval: () => 12 }, (key: string) => key,
+		vi.fn());
+	let isCurrent = true;
+	const pending = handle({}, {}, 201, 'https://example.test/a', { providerId: 'test' }, () => isCurrent);
+	isCurrent = false;
+	resolveResponse({ promptResponses: ['Old selection'] });
+	await pending;
+	expect(replacePromptVariables).not.toHaveBeenCalled();
+	expect(replaceModelVariables).not.toHaveBeenCalled();
+	expect(clearInterval).toHaveBeenCalledExactlyOnceWith(12);
 });

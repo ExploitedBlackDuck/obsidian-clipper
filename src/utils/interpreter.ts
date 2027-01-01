@@ -464,7 +464,8 @@ export function collectPromptVariables(template: Template | null): PromptVariabl
 	return Array.from(promptMap.values());
 }
 
-export async function initializeInterpreter(template: Template, variables: { [key: string]: string }, tabId: number, currentUrl: string) {
+export async function initializeInterpreter(template: Template, variables: { [key: string]: string }, tabId: number, currentUrl: string, isCurrent: () => boolean) {
+	if (!isCurrent()) return;
 	const interpreterContainer = document.getElementById('interpreter');
 	const interpretBtn = document.getElementById('interpret-btn');
 	const promptContextTextarea = document.getElementById('prompt-context') as HTMLTextAreaElement;
@@ -490,6 +491,19 @@ export async function initializeInterpreter(template: Template, variables: { [ke
 
 	const promptVariables = collectPromptVariables(template);
 
+	// Release controls left by the previous refresh before starting a new one.
+	interpreterContainer?.classList.remove('processing', 'done', 'error');
+	if (interpretBtn) {
+		interpretBtn.classList.remove('processing', 'done', 'error');
+		interpretBtn.removeAttribute('disabled');
+		interpretBtn.textContent = getMessage('interpret');
+	}
+	for (const id of ['clip-btn', 'more-btn']) document.getElementById(id)?.removeAttribute('disabled');
+	for (const id of ['interpreter-error', 'interpreter-timer']) {
+		const element = document.getElementById(id);
+		if (element) element.style.display = 'none';
+	}
+
 	// Hide interpreter if it's disabled or there are no prompt variables
 	if (!generalSettings.interpreterEnabled || promptVariables.length === 0) {
 		if (interpreterContainer) interpreterContainer.style.display = 'none';
@@ -504,6 +518,7 @@ export async function initializeInterpreter(template: Template, variables: { [ke
 		const tokenCounter = document.getElementById('token-counter');
 		
 		const inputListener = () => {
+			if (!isCurrent()) return;
 			template.context = promptContextTextarea.value;
 			if (tokenCounter) {
 				updateTokenCount(promptContextTextarea.value, tokenCounter);
@@ -517,6 +532,7 @@ export async function initializeInterpreter(template: Template, variables: { [ke
 			|| generalSettings.defaultPromptContext
 			|| '{{fullHtml|remove_html:("#navbar,.footer,#footer,header,footer,style,script")|strip_tags:("script,h1,h2,h3,h4,h5,h6,meta,a,ol,ul,li,p,em,strong,i,b,s,strike,u,sup,sub,img,video,audio,math,table,cite,td,th,tr,caption")|strip_attr:("alt,src,href,id,content,property,name,datetime,title")}}';
 		promptToDisplay = await compileTemplate(tabId, promptToDisplay, variables, currentUrl);
+		if (!isCurrent()) return;
 		promptContextTextarea.value = promptToDisplay;
 		
 		// Initial token count
@@ -529,18 +545,20 @@ export async function initializeInterpreter(template: Template, variables: { [ke
 		// Only add click listener if auto-run is disabled
 		if (interpretBtn && !generalSettings.interpreterAutoRun) {
 			const clickListener = async () => {
+				if (!isCurrent()) return;
 				const selectedModelId = modelSelect.value;
 				const modelConfig = generalSettings.models.find(m => m.id === selectedModelId);
 				if (!modelConfig) {
 					throw new Error(`Model configuration not found for ${selectedModelId}`);
 				}
-				await handleInterpreterUI(template, variables, tabId, currentUrl, modelConfig);
+				await handleInterpreterUI(template, variables, tabId, currentUrl, modelConfig, isCurrent);
 			};
 			storeListener(interpretBtn, 'click', clickListener);
 		}
 
 		if (modelSelect) {
 			const changeListener = async () => {
+				if (!isCurrent()) return;
 				generalSettings.interpreterModel = modelSelect.value;
 				await saveSettings();
 			};
@@ -568,7 +586,7 @@ export async function initializeInterpreter(template: Template, variables: { [ke
 			if (!lastSelectedModel && enabledModels.length > 0) {
 				generalSettings.interpreterModel = enabledModels[0].id;
 				await saveSettings();
-				modelSelect.value = generalSettings.interpreterModel;
+				if (isCurrent()) modelSelect.value = generalSettings.interpreterModel;
 			}
 		}
 	}
@@ -579,8 +597,10 @@ export async function handleInterpreterUI(
 	variables: { [key: string]: string },
 	tabId: number,
 	currentUrl: string,
-	modelConfig: ModelConfig
+	modelConfig: ModelConfig,
+	isCurrent: () => boolean,
 ): Promise<void> {
+	if (!isCurrent()) return;
 	const interpreterContainer = document.getElementById('interpreter');
 	const interpretBtn = document.getElementById('interpret-btn') as HTMLButtonElement;
 	const interpreterErrorMessage = document.getElementById('interpreter-error') as HTMLDivElement;
@@ -588,6 +608,7 @@ export async function handleInterpreterUI(
 	const clipButton = document.getElementById('clip-btn') as HTMLButtonElement;
 	const moreButton = document.getElementById('more-btn') as HTMLButtonElement;
 	const promptContextTextarea = document.getElementById('prompt-context') as HTMLTextAreaElement;
+	let timerInterval: number | undefined;
 
 	try {
 		// Hide any previous error message
@@ -619,7 +640,6 @@ export async function handleInterpreterUI(
 
 		// Start the timer
 		const startTime = performance.now();
-		let timerInterval: number;
 
 		// Change button text and add class
 		interpretBtn.textContent = getMessage('thinking');
@@ -635,15 +655,19 @@ export async function handleInterpreterUI(
 
 		// Update the timer text with elapsed time
 		timerInterval = window.setInterval(() => {
+			if (!isCurrent()) {
+				clearInterval(timerInterval);
+				return;
+			}
 			const elapsedTime = performance.now() - startTime;
 			responseTimer.textContent = formatDuration(elapsedTime);
 		}, 10);
 
 		const { promptResponses } = await sendToLLM(contextToUse, contentToProcess, promptVariables, modelConfig);
+		if (!isCurrent()) return;
 		debugLog('Interpreter', 'LLM response:', { promptResponses });
 
 		// Stop the timer and update UI
-		clearInterval(timerInterval);
 		const endTime = performance.now();
 		const totalTime = endTime - startTime;
 		responseTimer.textContent = formatDuration(totalTime);
@@ -674,6 +698,7 @@ export async function handleInterpreterUI(
 		}
 
 	} catch (error) {
+		if (!isCurrent()) return;
 		console.error('Error processing LLM:', error);
 		
 		// Revert button text and remove class in case of error
@@ -701,6 +726,8 @@ export async function handleInterpreterUI(
 		} else {
 			throw new Error('An unknown error occurred while processing the interpreter request.');
 		}
+	} finally {
+		clearInterval(timerInterval);
 	}
 }
 
